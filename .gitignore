@@ -1,0 +1,11 @@
+artifacts/
+build/
+node_modules/
+*.log
+*.pyc
+__pycache__/
+.venv/
+.env*
+.DS_Store
+.vscode/
+.idea/
