@@ -120,8 +120,10 @@ uniform mat4 uVP;
 uniform mat4 uModel;
 out vec3 vNorm;
 out vec2 vUv;
+out vec3 vWorldPos;
 void main() {
   vec4 wp = uModel * vec4(aPos, 1.0);
+  vWorldPos = wp.xyz;
   vNorm = mat3(uModel) * aNorm;
   vUv = aUv;
   gl_Position = uVP * wp;
@@ -130,6 +132,7 @@ const basicFS = `#version 300 es
 precision mediump float;
 in vec3 vNorm;
 in vec2 vUv;
+in vec3 vWorldPos;
 uniform vec3 uColor;
 uniform sampler2D uTex;
 uniform float uUseTex;
@@ -137,6 +140,7 @@ uniform float uShade;
 uniform float uAlphaTest;
 uniform vec2 uUvScale;
 uniform vec3 uLightDir;
+uniform vec3 uCamPos;
 out vec4 outColor;
 void main() {
   vec3 albedo = uColor;
@@ -146,9 +150,23 @@ void main() {
     vec3 t = t4.rgb;
     albedo = pow(max(t, vec3(0.0)), vec3(2.2)) * uColor;
   }
-  float ndl = abs(dot(normalize(vNorm), normalize(uLightDir)));
-  float shade = mix(1.0, 0.08 + 0.34 * ndl, uShade);
+  vec3 N = normalize(vNorm);
+  vec3 L = normalize(uLightDir);
+  float ndl = abs(dot(N, L));
+  float shade = mix(1.0, 0.09 + 0.36 * ndl, uShade);
   vec3 lin = albedo * shade;
+  // Authentic UE3 Blinn-Phong specular on glossy Launchpad surface & dark room plastic
+  if (uShade > 0.5) {
+    vec3 V = normalize(uCamPos - vWorldPos);
+    vec3 specL = normalize(vec3(-0.60, 0.38, -0.70));
+    vec3 H = normalize(specL + V);
+    float ndh = max(dot(N, H), 0.0);
+    float isHoriz = smoothstep(0.6, 0.95, abs(N.y));
+    float isDark = 1.0 - smoothstep(0.02, 0.16, max(albedo.r, max(albedo.g, albedo.b)));
+    float specStr = mix(0.02, 0.14, isHoriz * isDark);
+    float shininess = mix(28.0, 16.0, isHoriz * isDark);
+    lin += vec3(0.95, 0.97, 1.0) * pow(ndh, shininess) * specStr;
+  }
   outColor = vec4(pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
 }`;
 
@@ -239,7 +257,7 @@ const U = {
     color: gl.getUniformLocation(basicProg, 'uColor'), tex: gl.getUniformLocation(basicProg, 'uTex'),
     useTex: gl.getUniformLocation(basicProg, 'uUseTex'), shade: gl.getUniformLocation(basicProg, 'uShade'),
     uvScale: gl.getUniformLocation(basicProg, 'uUvScale'), alphaTest: gl.getUniformLocation(basicProg, 'uAlphaTest'),
-    light: gl.getUniformLocation(basicProg, 'uLightDir'),
+    light: gl.getUniformLocation(basicProg, 'uLightDir'), camPos: gl.getUniformLocation(basicProg, 'uCamPos'),
   },
   pad: {
     vp: gl.getUniformLocation(padProg, 'uVP'), base: gl.getUniformLocation(padProg, 'uBase'),
@@ -570,6 +588,9 @@ function ensureAudio() {
   const ctx = new AC({ latencyHint: 'interactive' });
   const master = ctx.createGain();
   master.gain.value = 0.55;
+  const padGain = ctx.createGain();
+  padGain.gain.value = 0.65;
+  padGain.connect(master);
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 2048;
   master.connect(analyser);
@@ -578,10 +599,11 @@ function ensureAudio() {
   state.audio.rmsBuf = new Float32Array(analyser.fftSize);
   state.audio.ctx = ctx;
   state.audio.master = master;
+  state.audio.padGain = padGain;
   state.audio.unlocked = true;
   state.audio.nextBeatTime = ctx.currentTime + 0.05;
   state.audio.beatQueue = [];
-  state.audio.timer = setInterval(() => schedulerTick(), 60);
+  state.audio.timer = setInterval(() => schedulerTick(), 80);
   ctx.resume().catch(() => {});
   // Kick the authentic sample bank lazily after the user gesture / first playable frame.
   startAudioPrefetch();
@@ -590,9 +612,9 @@ function ensureAudio() {
 }
 function loadPadBuffer(p) {
   const a = state.audio;
-  if (!a.ctx || a.buffers.has(p.audioKey) || a.loading.has(p.audioKey)) return;
+  if (!a.ctx || a.buffers.has(p.audioKey) || a.loading.has(p.audioKey)) return Promise.resolve();
   a.loading.add(p.audioKey);
-  fetch(`assets/audio/${p.audioKey}.ogg`)
+  return fetch(`assets/audio/${p.audioKey}.ogg`)
     .then(r => { if (!r.ok) throw new Error('audio ' + r.status); return r.arrayBuffer(); })
     .then(buf => a.ctx.decodeAudioData(buf))
     .then(decoded => { a.buffers.set(p.audioKey, decoded); })
@@ -602,7 +624,7 @@ function loadPadBuffer(p) {
 function startAudioPrefetch() {
   if (audioFetcherStarted) return;
   audioFetcherStarted = true;
-  // Fetch the authentic 64-pad bank after the app is already playable, 2 at a time.
+  // Fetch the authentic 64-pad bank after the app is already playable, 1 at a time.
   let idx = 0;
   const pump = () => {
     if (!state.audio.ctx || idx >= padList.length) return;
@@ -616,8 +638,12 @@ function playBufferAt(buffer, time, gainScale = 0.7) {
   const ctx = state.audio.ctx;
   const src = ctx.createBufferSource();
   src.buffer = buffer;
-  const g = ctx.createGain(); g.gain.value = gainScale;
-  src.connect(g); g.connect(state.audio.master);
+  if (Math.abs(gainScale - 0.65) < 0.1 && state.audio.padGain) {
+    src.connect(state.audio.padGain);
+  } else {
+    const g = ctx.createGain(); g.gain.value = gainScale;
+    src.connect(g); g.connect(state.audio.master);
+  }
   src.start(time);
   state.audio.voices++;
   state.audio.scheduled++;
@@ -637,23 +663,14 @@ function playSynthAt(p, time) {
   state.audio.voices++;
   state.audio.scheduled++;
 }
-function startPadRms(p) {
+function sampleAudioRmsOnce() {
   const a = state.audio;
-  if (!a.ctx || !a.analyser || !a.rmsBuf) return;
-  const start = performance.now();
-  let peak = 0;
-  const tick = () => {
-    if (!a.analyser) return;
-    a.analyser.getFloatTimeDomainData(a.rmsBuf);
-    let sum = 0;
-    const b = a.rmsBuf;
-    for (let i = 0; i < b.length; i++) sum += b[i] * b[i];
-    const rms = Math.sqrt(sum / b.length);
-    if (rms > peak) peak = rms;
-    if (performance.now() - start < 230) setTimeout(tick, 12);
-    else state.audioRms[p.audioKey] = Math.max(state.audioRms[p.audioKey] || 0, peak);
-  };
-  setTimeout(tick, 10);
+  if (!a.ctx || !a.analyser || !a.rmsBuf) return 0;
+  a.analyser.getFloatTimeDomainData(a.rmsBuf);
+  let sum = 0;
+  const b = a.rmsBuf;
+  for (let i = 0; i < b.length; i++) sum += b[i] * b[i];
+  return Math.sqrt(sum / b.length);
 }
 function triggerPadSoundNow(p) {
   const a = state.audio;
@@ -661,7 +678,6 @@ function triggerPadSoundNow(p) {
   const buf = a.buffers.get(p.audioKey);
   const t = a.ctx.currentTime + 0.005;
   if (buf) playBufferAt(buf, t, 0.85); else playSynthAt(p, t);
-  startPadRms(p);
 }
 function triggerPadByIndex(i, source) {
   const p = padList[i];
@@ -1100,7 +1116,7 @@ function computeViews() {
   const cp = padList[state.closeupPad] || padList[0];
   const cpTarget = [cp.x, cp.y + 40, cp.z];
   views.pads_closeup = eyeFor(state.camYaw, -0.62, 560, cpTarget);
-  // dancer view framed from the extracted actor bounds
+  // dancer view framed full-body from inside the Launchpad room looking toward the dancing CasualMan
   if (dancer) {
     const bb = dancer.bboxLocal;
     const c = transformPoint(dancer.model, (bb[0]+bb[3])/2, (bb[1]+bb[4])/2, (bb[2]+bb[5])/2, [0,0,0]);
@@ -1112,12 +1128,14 @@ function computeViews() {
       if (d > hmax) hmax = d;
     }
     const R = Math.max(2000, hmax);
-    const eye = [c[0] + R * 0.20, c[1] + R * 0.10, c[2] + R * 0.68];
-    views.dancer = { eye, target: c };
+    // Stand in the room (~32k units toward the Launchpad desk) so the full animated skeleton fits cleanly in frame
+    const eye = [c[0] - R * 1.95, c[1] + R * 0.18, c[2] + R * 0.65];
+    const target = [c[0], c[1] + R * 0.05, c[2]];
+    views.dancer = { eye, target };
     views.dancerInfo = { center: c, radius: R };
   }
-  // exterior window / structure view: real extracted UE3 beech tree + house window frame outside the room
-  views.window = { eye: [-35200, 12000, 130000], target: [-35200, 8000, 112888] };
+  // interior-to-exterior window view: looking through the living room window at the extracted UE3 beech_03 canopy & exterior sky
+  views.window = { eye: [168000, 11000, -98000], target: [190824, 15000, -122002] };
   // room scale overview
   {
     let mnx = 1e9, mxx = -1e9, mnz = 1e9, mxz = -1e9;
@@ -1153,7 +1171,7 @@ function renderFrame(dt) {
   gl.enable(gl.DEPTH_TEST);
   gl.depthFunc(gl.LEQUAL);
   gl.disable(gl.BLEND);
-  gl.clearColor(0.055, 0.065, 0.085, 1.0);
+  gl.clearColor(0.42, 0.58, 0.76, 1.0);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
   const g = state.goat;
@@ -1170,7 +1188,7 @@ function renderFrame(dt) {
     camEye[2] = camTarget[2] - fz * state.camDist;
   }
 
-  const proj = mat4Perspective(state.vfov, w / h, 4, 120000, _proj);
+  const proj = mat4Perspective(state.vfov, w / h, 4, 260000, _proj);
   const view = mat4LookAt(camEye, camTarget, UP, _view);
   viewProj = mat4Multiply(proj, view, _vp);
 
@@ -1179,6 +1197,7 @@ function renderFrame(dt) {
   gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
   gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
   gl.uniform3fv(U.basic.light, lightDir);
+  gl.uniform3fv(U.basic.camPos, camEye);
   gl.uniform1i(U.basic.tex, 0);
   gl.activeTexture(gl.TEXTURE0);
   for (const passAdd of [false, true]) {
@@ -1450,6 +1469,16 @@ async function init() {
     if (o.tz !== undefined) state.camTargetZ = o.tz;
     state.viewOverride = null; state.viewName = 'spawn';
   };
+  window.__preloadAllAudio = async () => {
+    ensureAudio();
+    if (!state.audio.ctx) return 0;
+    const batch = 8;
+    for (let i = 0; i < padList.length; i += batch) {
+      await Promise.all(padList.slice(i, i + batch).map(p => loadPadBuffer(p)));
+    }
+    return state.audio.buffers.size;
+  };
+  window.__sampleAudioRms = sampleAudioRmsOnce;
   window.__parityInfo = () => ({
     padCount: padList.length,
     uniquePadTextures: state.padTexturesUnique || 0,
