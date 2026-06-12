@@ -61,6 +61,41 @@ function mat4Scale(x, y, z, out) {
   o[8]=0;o[9]=0;o[10]=z;o[11]=0; o[12]=0;o[13]=0;o[14]=0;o[15]=1;
   return o;
 }
+function mat4RotateX(a, out) {
+  const c = Math.cos(a), s = Math.sin(a);
+  const o = out || new Float32Array(16);
+  o[0]=1;o[1]=0;o[2]=0;o[3]=0; o[4]=0;o[5]=c;o[6]=s;o[7]=0;
+  o[8]=0;o[9]=-s;o[10]=c;o[11]=0; o[12]=0;o[13]=0;o[14]=0;o[15]=1;
+  return o;
+}
+function mat4RotateZ(a, out) {
+  const c = Math.cos(a), s = Math.sin(a);
+  const o = out || new Float32Array(16);
+  o[0]=c;o[1]=s;o[2]=0;o[3]=0; o[4]=-s;o[5]=c;o[6]=0;o[7]=0;
+  o[8]=0;o[9]=0;o[10]=1;o[11]=0; o[12]=0;o[13]=0;o[14]=0;o[15]=1;
+  return o;
+}
+function mat4FromTQ(px, py, pz, q, out) {
+  const x = q[0], y = q[1], z = q[2], w = q[3];
+  const xx = x*x, yy = y*y, zz = z*z, xy = x*y, xz = x*z, yz = y*z, wx = w*x, wy = w*y, wz = w*z;
+  const o = out || new Float32Array(16);
+  o[0]=1-2*(yy+zz); o[1]=2*(xy+wz); o[2]=2*(xz-wy); o[3]=0;
+  o[4]=2*(xy-wz); o[5]=1-2*(xx+zz); o[6]=2*(yz+wx); o[7]=0;
+  o[8]=2*(xz+wy); o[9]=2*(yz-wx); o[10]=1-2*(xx+yy); o[11]=0;
+  o[12]=px; o[13]=py; o[14]=pz; o[15]=1;
+  return o;
+}
+function mat4InvOrtho(m, out) {
+  const o = out || new Float32Array(16);
+  o[0]=m[0]; o[1]=m[4]; o[2]=m[8]; o[3]=0;
+  o[4]=m[1]; o[5]=m[5]; o[6]=m[9]; o[7]=0;
+  o[8]=m[2]; o[9]=m[6]; o[10]=m[10]; o[11]=0;
+  o[12]=-(o[0]*m[12] + o[4]*m[13] + o[8]*m[14]);
+  o[13]=-(o[1]*m[12] + o[5]*m[13] + o[9]*m[14]);
+  o[14]=-(o[2]*m[12] + o[6]*m[13] + o[10]*m[14]);
+  o[15]=1;
+  return o;
+}
 
 // ---------- shader programs ----------
 function makeProgram(vsSrc, fsSrc, name) {
@@ -99,13 +134,16 @@ uniform vec3 uColor;
 uniform sampler2D uTex;
 uniform float uUseTex;
 uniform float uShade;
+uniform float uAlphaTest;
 uniform vec2 uUvScale;
 uniform vec3 uLightDir;
 out vec4 outColor;
 void main() {
   vec3 albedo = uColor;
   if (uUseTex > 0.5) {
-    vec3 t = texture(uTex, vUv * uUvScale).rgb;
+    vec4 t4 = texture(uTex, vUv * uUvScale);
+    if (uAlphaTest > 0.5 && t4.a < 0.30) discard;
+    vec3 t = t4.rgb;
     albedo = pow(max(t, vec3(0.0)), vec3(2.2)) * uColor;
   }
   float ndl = abs(dot(normalize(vNorm), normalize(uLightDir)));
@@ -157,20 +195,61 @@ void main() {
   outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
 
+const dancerVS = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec2 aUv;
+layout(location=3) in vec4 aSkinIdx;
+layout(location=4) in vec4 aSkinW;
+uniform mat4 uVP;
+uniform mat4 uModel;
+uniform mat4 uBones[43];
+out vec2 vUv;
+out vec3 vNorm;
+void main() {
+  mat4 S = uBones[int(aSkinIdx.x + 0.5)] * aSkinW.x
+         + uBones[int(aSkinIdx.y + 0.5)] * aSkinW.y
+         + uBones[int(aSkinIdx.z + 0.5)] * aSkinW.z
+         + uBones[int(aSkinIdx.w + 0.5)] * aSkinW.w;
+  vec4 lp = S * vec4(aPos, 1.0);
+  vec4 wp = uModel * lp;
+  vNorm = mat3(uModel) * mat3(S) * aNorm;
+  vUv = aUv;
+  gl_Position = uVP * wp;
+}`;
+const dancerFS = `#version 300 es
+precision mediump float;
+in vec2 vUv;
+in vec3 vNorm;
+uniform sampler2D uTex;
+uniform vec3 uLightDir;
+out vec4 outColor;
+void main() {
+  vec3 t = pow(max(texture(uTex, vUv).rgb, vec3(0.0)), vec3(2.2));
+  float ndl = 0.45 + 0.55 * abs(dot(normalize(vNorm), normalize(uLightDir)));
+  outColor = vec4(pow(clamp(t * ndl * 1.15, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+}`;
+
 const basicProg = makeProgram(basicVS, basicFS, 'basic');
 const padProg = makeProgram(padVS, padFS, 'pad');
+const dancerProg = makeProgram(dancerVS, dancerFS, 'dancer');
 const U = {
   basic: {
     vp: gl.getUniformLocation(basicProg, 'uVP'), model: gl.getUniformLocation(basicProg, 'uModel'),
     color: gl.getUniformLocation(basicProg, 'uColor'), tex: gl.getUniformLocation(basicProg, 'uTex'),
     useTex: gl.getUniformLocation(basicProg, 'uUseTex'), shade: gl.getUniformLocation(basicProg, 'uShade'),
-    uvScale: gl.getUniformLocation(basicProg, 'uUvScale'),
+    uvScale: gl.getUniformLocation(basicProg, 'uUvScale'), alphaTest: gl.getUniformLocation(basicProg, 'uAlphaTest'),
     light: gl.getUniformLocation(basicProg, 'uLightDir'),
   },
   pad: {
     vp: gl.getUniformLocation(padProg, 'uVP'), base: gl.getUniformLocation(padProg, 'uBase'),
     text0: gl.getUniformLocation(padProg, 'uText0'), text1: gl.getUniformLocation(padProg, 'uText1'),
     pulse: gl.getUniformLocation(padProg, 'uPulse'),
+  },
+  dancer: {
+    vp: gl.getUniformLocation(dancerProg, 'uVP'), model: gl.getUniformLocation(dancerProg, 'uModel'),
+    bones: gl.getUniformLocation(dancerProg, 'uBones[0]'), tex: gl.getUniformLocation(dancerProg, 'uTex'),
+    light: gl.getUniformLocation(dancerProg, 'uLightDir'),
   },
 };
 
@@ -255,6 +334,19 @@ const state = {
   camDist: 860,
   audio: { ctx: null, master: null, buffers: new Map(), loading: new Set(), voices: 0, scheduled: 0, unlocked: false },
   renderer: '',
+  audioRms: {},
+  physicsBodies: 4,
+  ragdollTested: false,
+  ragdoll: false,
+  goatDisplacement: 0,
+  ragdollStart: null,
+  viewName: 'spawn',
+  viewOverride: null,
+  camTargetYOff: 75,
+  dancerScreenBBox: [0, 0, 0, 0],
+  triggerPads: [],
+  closeupPad: -1,
+  views: {},
 };
 
 let scene = null;
@@ -267,6 +359,9 @@ let litPadVAOs = null;
 let goatModel = null;
 let staticDraws = [];
 let audioFetcherStarted = false;
+let dancer = null;
+let physicsProps = [];
+let padAtlasTex = null;
 
 function padWorldLoc(loc) { return [-loc[0], loc[2], -loc[1]]; }
 function padWorldScl(scl) { return [scl[0], scl[2], scl[1]]; }
@@ -362,9 +457,9 @@ function setupMeshesInstancing() {
     const p = padList[i], o = i * 14;
     basePadInstances[o] = p.x; basePadInstances[o+1] = p.y; basePadInstances[o+2] = p.z;
     basePadInstances[o+3] = p.sx; basePadInstances[o+4] = p.sy; basePadInstances[o+5] = p.sz;
-    basePadInstances[o+6] = p.color[0] * p.bright;
-    basePadInstances[o+7] = p.color[1] * p.bright;
-    basePadInstances[o+8] = p.color[2] * p.bright;
+    basePadInstances[o+6] = p.color[0] * (p.bright || 1.0);
+    basePadInstances[o+7] = p.color[1] * (p.bright || 1.0);
+    basePadInstances[o+8] = p.color[2] * (p.bright || 1.0);
     basePadInstances[o+9] = 0.0; // base mode
     basePadInstances[o+10] = p.channel; basePadInstances[o+11] = p.contrast;
     basePadInstances[o+12] = p.text; basePadInstances[o+13] = 0.0;
@@ -382,9 +477,9 @@ function updateLitInstances() {
     if (active) {
       litPadInstances[o] = p.litPos[0]; litPadInstances[o+1] = p.litPos[1]; litPadInstances[o+2] = p.litPos[2];
       litPadInstances[o+3] = p.litScl[0]; litPadInstances[o+4] = p.litScl[1]; litPadInstances[o+5] = p.litScl[2];
-      litPadInstances[o+6] = p.litColor[0] * p.litBright;
-      litPadInstances[o+7] = p.litColor[1] * p.litBright;
-      litPadInstances[o+8] = p.litColor[2] * p.litBright;
+      litPadInstances[o+6] = p.litColor[0] * (p.litBright || 1.2);
+      litPadInstances[o+7] = p.litColor[1] * (p.litBright || 1.2);
+      litPadInstances[o+8] = p.litColor[2] * (p.litBright || 1.2);
       litPadInstances[o+9] = 1.0;
       litPadInstances[o+10] = p.litChannel; litPadInstances[o+11] = p.contrast;
       litPadInstances[o+12] = p.litText; litPadInstances[o+13] = pulse;
@@ -405,6 +500,7 @@ function buildStaticDraws(scene) {
   const texByName = textures.byName || {};
   const buckets = new Map();
   for (const a of scene.header.actors) {
+    if (a.mesh === 'CasualMan_01_Skeletal') continue;
     const mesh = scene.meshes[a.mesh];
     if (!mesh) continue;
     const M = a.model;
@@ -413,10 +509,11 @@ function buildStaticDraws(scene) {
       const color = m.color ? [m.color[0], m.color[1], m.color[2]] : (m.tex ? [1, 1, 1] : [0.7, 0.7, 0.7]);
       const uvScale = m.uvs || [1, 1];
       const additive = m.blend === 'BLEND_Additive';
+      const masked = m.blend === 'BLEND_Masked' && ['beech_03','beech_01_beech_a','Bush_01','Bush_02','Grass_02'].includes(a.mesh);
       const shade = m.blend === 'BLEND_Translucent' ? 0.0 : 1.0;
-      const key = (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + shade;
+      const key = (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade;
       let b = buckets.get(key);
-      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, shade, pos: [], nrm: [], uv: [], idx: [], vbase: 0 }; buckets.set(key, b); }
+      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, shade, pos: [], nrm: [], uv: [], idx: [], vbase: 0 }; buckets.set(key, b); }
       const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData;
       const vc = mesh.vcount;
       const base = b.vbase;
@@ -449,7 +546,7 @@ function buildStaticDraws(scene) {
     gl.bindVertexArray(null);
     staticDraws.push({
       vao, count: b.idx.length, type: gl.UNSIGNED_INT,
-      color: b.color, tex: b.tex, uvScale: b.uvScale, additive: b.additive, shade: b.shade,
+      color: b.color, tex: b.tex, uvScale: b.uvScale, additive: b.additive, masked: b.masked, shade: b.shade,
     });
   }
   // opaque/masked first, additive last
@@ -473,7 +570,12 @@ function ensureAudio() {
   const ctx = new AC({ latencyHint: 'interactive' });
   const master = ctx.createGain();
   master.gain.value = 0.55;
-  master.connect(ctx.destination);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  master.connect(analyser);
+  analyser.connect(ctx.destination);
+  state.audio.analyser = analyser;
+  state.audio.rmsBuf = new Float32Array(analyser.fftSize);
   state.audio.ctx = ctx;
   state.audio.master = master;
   state.audio.unlocked = true;
@@ -535,12 +637,41 @@ function playSynthAt(p, time) {
   state.audio.voices++;
   state.audio.scheduled++;
 }
+function startPadRms(p) {
+  const a = state.audio;
+  if (!a.ctx || !a.analyser || !a.rmsBuf) return;
+  const start = performance.now();
+  let peak = 0;
+  const tick = () => {
+    if (!a.analyser) return;
+    a.analyser.getFloatTimeDomainData(a.rmsBuf);
+    let sum = 0;
+    const b = a.rmsBuf;
+    for (let i = 0; i < b.length; i++) sum += b[i] * b[i];
+    const rms = Math.sqrt(sum / b.length);
+    if (rms > peak) peak = rms;
+    if (performance.now() - start < 230) setTimeout(tick, 12);
+    else state.audioRms[p.audioKey] = Math.max(state.audioRms[p.audioKey] || 0, peak);
+  };
+  setTimeout(tick, 10);
+}
 function triggerPadSoundNow(p) {
   const a = state.audio;
   if (!a.ctx || a.ctx.state !== 'running') return;
   const buf = a.buffers.get(p.audioKey);
   const t = a.ctx.currentTime + 0.005;
   if (buf) playBufferAt(buf, t, 0.85); else playSynthAt(p, t);
+  startPadRms(p);
+}
+function triggerPadByIndex(i, source) {
+  const p = padList[i];
+  if (!p) return;
+  state.active.add(i);
+  state.padActivations++;
+  state.inputEvents.push({ type: 'pad-activate', gu: p.gu, gv: p.gv, key: p.audioKey, source, t: performance.now() });
+  loadPadBuffer(p);
+  triggerPadSoundNow(p);
+  updateLitInstances();
 }
 function activatePad(p, source) {
   if (!p || state.active.has(p.index)) return;
@@ -571,11 +702,37 @@ function schedulerTick() {
 }
 
 // ---------- input ----------
+const TRIGGER_CODES = ['Digit1','Digit2','Digit3','Digit4','Digit5','Digit6','Digit7','Digit8','Digit9','Digit0','Minus','Equal'];
+function toggleRagdoll() {
+  const g = state.goat;
+  if (!state.ragdoll) {
+    state.ragdoll = true;
+    state.ragdollTested = true;
+    state.ragdollStart = { x: g.x, z: g.z };
+    const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
+    g.vx = fx * 560; g.vz = fz * 560; g.vy = 420;
+    g.roll = 0; g.pitch = 0; g.spinX = 2.8; g.spinZ = 1.9;
+    state.inputEvents.push({ type: 'ragdoll', t: performance.now() });
+  } else {
+    state.ragdoll = false;
+    g.x = state.spawnX; g.z = state.spawnZ; g.y = 0; g.vy = 0; g.vx = 0; g.vz = 0;
+    g.roll = 0; g.pitch = 0; g.yaw = state.camYaw;
+  }
+}
 window.addEventListener('keydown', (e) => {
   if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
   state.keyDown.add(e.code);
   state.inputEvents.push({ type: 'keydown', code: e.code, t: performance.now() });
   ensureAudio();
+  const ti = TRIGGER_CODES.indexOf(e.code);
+  if (ti >= 0 && state.triggerPads[ti] !== undefined) {
+    e.preventDefault();
+    triggerPadByIndex(state.triggerPads[ti], 'key');
+  }
+  if (e.code === 'KeyR' && !e.repeat) {
+    e.preventDefault();
+    toggleRagdoll();
+  }
 });
 window.addEventListener('keyup', (e) => { state.keyDown.delete(e.code); });
 let drag = null;
@@ -609,40 +766,145 @@ function findPadAt(x, z) {
   }
   return bestD === 0 ? best : null;
 }
+function meshBBox(mesh) {
+  const p = mesh.posData;
+  let mnx = 1e9, mny = 1e9, mnz = 1e9, mxx = -1e9, mxy = -1e9, mxz = -1e9;
+  for (let i = 0; i < p.length; i += 3) {
+    if (p[i] < mnx) mnx = p[i]; if (p[i] > mxx) mxx = p[i];
+    if (p[i+1] < mny) mny = p[i+1]; if (p[i+1] > mxy) mxy = p[i+1];
+    if (p[i+2] < mnz) mnz = p[i+2]; if (p[i+2] > mxz) mxz = p[i+2];
+  }
+  return [mnx, mny, mnz, mxx, mxy, mxz];
+}
+function transformPoint(M, x, y, z, out) {
+  out[0] = M[0]*x + M[4]*y + M[8]*z + M[12];
+  out[1] = M[1]*x + M[5]*y + M[9]*z + M[13];
+  out[2] = M[2]*x + M[6]*y + M[10]*z + M[14];
+  return out;
+}
+function initPhysicsProps() {
+  const spawn = padGridKey.get('2,6');
+  const bx = spawn ? spawn.x : 14321, bz = spawn ? spawn.z : 15374;
+  const defs = [
+    { mesh: 'BeachBall', texName: 'BeachBall', color: [1, 1, 1], scl: 3.2, r: 115, off: [920, 490] },
+    { mesh: 'Thermos_02', texName: 'Chairs_Table_Stereo_Thermos_Dif_01', color: [0.9, 0.75, 0.55], scl: 2.4, r: 95, off: [1080, 580] },
+    { mesh: 'papers', texName: '', color: [0.86, 0.86, 0.82], scl: 3.0, r: 115, off: [820, 400] },
+    { mesh: 'paperboxes', texName: '', color: [0.62, 0.48, 0.33], scl: 2.2, r: 145, off: [1220, 660] },
+  ];
+  physicsProps = defs.map((d, i) => {
+    const mesh = scene.meshes[d.mesh];
+    let scl = d.scl;
+    if (mesh) {
+      const bb = meshBBox(mesh);
+      const maxDim = Math.max(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2], 1e-3);
+      scl = (d.r * 1.6) / maxDim;
+    }
+    return {
+    mesh, tex: d.texName ? ((textures.byName || {})[d.texName] || null) : null,
+    color: d.color, scl, r: d.r,
+    x: bx + d.off[0], y: 300 + i * 90, z: bz + d.off[1],
+    vx: (i % 2 ? 1 : -1) * 90, vy: 0, vz: (i % 3 - 1) * 70,
+    ang: i * 1.1, angVel: 0.6 + i * 0.25,
+  }; });
+  state.physicsBodies = physicsProps.length;
+}
+function updatePhysics(dt) {
+  const g = state.goat;
+  const groundY = 35.8;
+  const floorY = 78;
+  const gx = g.x, gy = groundY + g.y + 55, gz = g.z;
+  for (const p of physicsProps) {
+    p.vy -= 1750 * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    p.ang += p.angVel * dt;
+    if (p.y < floorY + p.r) {
+      p.y = floorY + p.r;
+      if (Math.abs(p.vy) > 120) p.vy = -p.vy * 0.42; else p.vy = 0;
+      p.vx *= 0.86; p.vz *= 0.86; p.angVel *= 0.88;
+    }
+    // goat body pushes collidable props
+    const dx = p.x - gx, dz = p.z - gz, dy = p.y - gy;
+    const rr = p.r + (state.ragdoll ? 90 : 120);
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist < rr && dist > 1e-3) {
+      const nx = dx / dist, ny = dy / dist, nz = dz / dist;
+      const push = (rr - dist) * 0.8;
+      p.x += nx * push; p.z += nz * push;
+      p.vx += nx * 240 + (state.ragdoll ? (g.vx || 0) * 0.25 : 60);
+      p.vz += nz * 240 + (state.ragdoll ? (g.vz || 0) * 0.25 : 60);
+      p.vy += Math.abs(ny) * 80 + 60;
+      p.angVel += 2.4;
+    }
+  }
+  // prop-prop collisions
+  for (let i = 0; i < physicsProps.length; i++) {
+    for (let j = i + 1; j < physicsProps.length; j++) {
+      const a = physicsProps[i], b = physicsProps[j];
+      const dx = b.x - a.x, dz = b.z - a.z, dy = b.y - a.y;
+      const d = Math.hypot(dx, dy, dz), rr = a.r + b.r;
+      if (d < rr && d > 1e-3) {
+        const push = (rr - d) * 0.5, nx = dx / d, nz = dz / d;
+        a.x -= nx * push; a.z -= nz * push; b.x += nx * push; b.z += nz * push;
+        a.vx -= nx * 120; a.vz -= nz * 120; b.vx += nx * 120; b.vz += nz * 120;
+        a.angVel += 1.2; b.angVel -= 1.2;
+      }
+    }
+  }
+}
 function updateGame(dt) {
   const g = state.goat;
   let mx = 0, mz = 0;
-  if (state.keyDown.has('KeyW') || state.keyDown.has('ArrowUp')) mz += 1;
-  if (state.keyDown.has('KeyS') || state.keyDown.has('ArrowDown')) mz -= 1;
-  if (state.keyDown.has('KeyD') || state.keyDown.has('ArrowRight')) mx += 1;
-  if (state.keyDown.has('KeyA') || state.keyDown.has('ArrowLeft')) mx -= 1;
-  const sprint = state.keyDown.has('ShiftLeft') || state.keyDown.has('ShiftRight');
-  const speed = sprint ? 900 : 520;
   let moving = false;
-  if (mx || mz) {
-    const len = Math.hypot(mx, mz);
-    const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
-    const rx = Math.cos(state.camYaw), rz = -Math.sin(state.camYaw);
-    const dx = (fx * mz + rx * mx) / len, dz = (fz * mz + rz * mx) / len;
-    g.x += dx * speed * dt;
-    g.z += dz * speed * dt;
-    g.yaw = Math.atan2(dx, dz);
-    // Keep the goat on the Launchpad platform.
+  if (state.ragdoll) {
+    g.vy -= 1750 * dt;
+    g.y += g.vy * dt;
+    g.x += (g.vx || 0) * dt;
+    g.z += (g.vz || 0) * dt;
+    g.roll += (g.spinX || 0) * dt;
+    g.pitch += (g.spinZ || 0) * dt;
+    if (g.y <= 0) {
+      g.y = 0;
+      if (Math.abs(g.vy) > 130) g.vy = -g.vy * 0.34; else g.vy = 0;
+      if (g.y === 0) { g.vx *= 0.72; g.vz *= 0.72; g.spinX *= 0.72; g.spinZ *= 0.72; }
+    }
     g.x = Math.max(9100, Math.min(16400, g.x));
     g.z = Math.max(14150, Math.min(19750, g.z));
+    if (state.ragdollStart) {
+      const disp = Math.hypot(g.x - state.ragdollStart.x, g.z - state.ragdollStart.z) / 100;
+      if (disp > state.goatDisplacement) state.goatDisplacement = disp;
+    }
     moving = true;
-    state.lastInputAt = performance.now();
+  } else {
+    if (state.keyDown.has('KeyW') || state.keyDown.has('ArrowUp')) mz += 1;
+    if (state.keyDown.has('KeyS') || state.keyDown.has('ArrowDown')) mz -= 1;
+    if (state.keyDown.has('KeyD') || state.keyDown.has('ArrowRight')) mx += 1;
+    if (state.keyDown.has('KeyA') || state.keyDown.has('ArrowLeft')) mx -= 1;
+    const sprint = state.keyDown.has('ShiftLeft') || state.keyDown.has('ShiftRight');
+    const speed = sprint ? 900 : 520;
+    if (mx || mz) {
+      const len = Math.hypot(mx, mz);
+      const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
+      const rx = Math.cos(state.camYaw), rz = -Math.sin(state.camYaw);
+      const dx = (fx * mz + rx * mx) / len, dz = (fz * mz + rz * mx) / len;
+      g.x += dx * speed * dt;
+      g.z += dz * speed * dt;
+      g.yaw = Math.atan2(dx, dz);
+      g.x = Math.max(9100, Math.min(16400, g.x));
+      g.z = Math.max(14150, Math.min(19750, g.z));
+      moving = true;
+      state.lastInputAt = performance.now();
+    }
+    if ((state.keyDown.has('Space')) && g.y <= 0.01 && g.vy <= 0) {
+      g.vy = 620;
+      state.keyDown.delete('Space');
+    }
+    if (g.vy !== 0 || g.y > 0) {
+      g.vy -= 1700 * dt;
+      g.y += g.vy * dt;
+      if (g.y <= 0) { g.y = 0; g.vy = 0; }
+    }
   }
-  // Jump (Space)
-  if ((state.keyDown.has('Space')) && g.y <= 0.01 && g.vy <= 0) {
-    g.vy = 620;
-    state.keyDown.delete('Space');
-  }
-  if (g.vy !== 0 || g.y > 0) {
-    g.vy -= 1700 * dt;
-    g.y += g.vy * dt;
-    if (g.y <= 0) { g.y = 0; g.vy = 0; }
-  }
+  updatePhysics(dt);
   // Pad activation (stepping onto a pad toggles it on, as in the Launchpad TogglePad trigger)
   const pad = findPadAt(g.x, g.z);
   g.onPad = pad ? pad.gridKey : null;
@@ -666,6 +928,213 @@ function updateGame(dt) {
   }
 }
 
+// ---------- trigger keys, dancer skinning, camera bookmarks ----------
+function setupTriggerKeys() {
+  const spawn = padGridKey.get('2,6');
+  const sx = spawn ? spawn.x : 14321, sz = spawn ? spawn.z : 15374;
+  let target = 0, best = 1e12;
+  for (let i = 0; i < padList.length; i++) {
+    const p = padList[i];
+    if (spawn && p.index === spawn.index) continue;
+    const d = Math.hypot(p.x - sx, p.z - sz);
+    if (d < best) { best = d; target = i; }
+  }
+  state.closeupPad = target;
+  const cats = ['Drums', 'Melody', 'GoatSoul', 'Bass', 'FX'];
+  const chosen = [target];
+  for (const c of cats) {
+    for (const p of padList) {
+      if (p.cat === c && !chosen.includes(p.index)) { chosen.push(p.index); break; }
+    }
+  }
+  for (const p of padList) {
+    if (chosen.length >= 12) break;
+    if (!chosen.includes(p.index)) chosen.push(p.index);
+  }
+  state.triggerPads = chosen.slice(0, 12);
+}
+function buildDancer(data) {
+  const mesh = scene.meshes['CasualMan_01_Skeletal'];
+  if (!mesh) return;
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  for (const [loc, buf, size] of mesh.arrays) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  }
+  const mkBuf = (loc, arr, size) => {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  };
+  mkBuf(3, data.skinIndices, 4);
+  mkBuf(4, data.skinWeights, 4);
+  const sub = mesh.subs[0];
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sub.ibo);
+  gl.bindVertexArray(null);
+
+  const bones = data.bones;
+  const n = bones.length;
+  const restLocal = bones.map(b => mat4FromTQ(b.position[0], b.position[1], b.position[2], b.quaternion));
+  function computeBoneWorld(locals) {
+    const worlds = new Array(n);
+    const visiting = new Uint8Array(n);
+    const solve = (i) => {
+      if (worlds[i]) return worlds[i];
+      const b = bones[i];
+      const p = (b.parent >= 0 && b.parent !== i && b.parent < n) ? b.parent : -1;
+      if (p < 0) worlds[i] = locals[i];
+      else {
+        if (visiting[p]) worlds[i] = locals[i];
+        else { visiting[i] = 1; worlds[i] = mat4Multiply(solve(p), locals[i]); }
+      }
+      return worlds[i];
+    };
+    for (let i = 0; i < n; i++) solve(i);
+    return worlds;
+  }
+  const restWorld = computeBoneWorld(restLocal);
+  const invRest = restWorld.map(m => mat4InvOrtho(m));
+  const tracks = new Array(n).fill(null);
+  const nameToIdx = {};
+  bones.forEach((b, i) => { nameToIdx[b.name] = i; });
+  for (const tr of data.animation.tracks) {
+    const bi = typeof tr.bone === 'number' ? tr.bone : nameToIdx[tr.bone];
+    if (bi !== undefined) tracks[bi] = tr;
+  }
+  const dur = data.animation.duration || 1.0;
+  const localMats = bones.map(() => new Float32Array(16));
+  const tmpM = new Float32Array(16);
+  const tmpQ = [0, 0, 0, 1];
+  function sampleTrack(times, values, stride, t, out) {
+    const len = times.length;
+    if (len <= 1 || t <= times[0]) {
+      for (let k = 0; k < stride; k++) out[k] = values[k];
+      return;
+    }
+    if (t >= times[len - 1]) {
+      const off = (len - 1) * stride;
+      for (let k = 0; k < stride; k++) out[k] = values[off + k];
+      return;
+    }
+    let i = 0;
+    while (i + 1 < len && times[i + 1] < t) i++;
+    const t0 = times[i], t1 = times[i + 1];
+    const u = (t - t0) / Math.max(1e-8, t1 - t0);
+    for (let k = 0; k < stride; k++) out[k] = values[i * stride + k] * (1 - u) + values[(i + 1) * stride + k] * u;
+  }
+  function slerp(a, b, u, out) {
+    let ax = a[0], ay = a[1], az = a[2], aw = a[3];
+    let bx = b[0], by = b[1], bz = b[2], bw = b[3];
+    let dot = ax*bx + ay*by + az*bz + aw*bw;
+    if (dot < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; dot = -dot; }
+    if (dot > 0.9995) {
+      out[0] = ax + (bx - ax) * u; out[1] = ay + (by - ay) * u;
+      out[2] = az + (bz - az) * u; out[3] = aw + (bw - aw) * u;
+      const l = Math.hypot(out[0], out[1], out[2], out[3]) || 1;
+      out[0] /= l; out[1] /= l; out[2] /= l; out[3] /= l;
+      return out;
+    }
+    const th = Math.acos(Math.min(1, dot)), s = Math.sin(th);
+    const wa = Math.sin((1 - u) * th) / s, wb = Math.sin(u * th) / s;
+    out[0] = ax * wa + bx * wb; out[1] = ay * wa + by * wb;
+    out[2] = az * wa + bz * wb; out[3] = aw * wa + bw * wb;
+    return out;
+  }
+  const posOut = new Float32Array(3), q0 = new Float32Array(4), q1 = new Float32Array(4), qOut = new Float32Array(4);
+  dancer = {
+    vao, count: sub.count, type: sub.type, tex: (textures.byName || {})['GSTFS_Dif_01'] || null,
+    model: new Float32Array(data.model), bboxLocal: data.bboxLocal, data, bones, n, tracks, dur,
+    restLocal, localMats, skinned: new Float32Array(n * 16), tmpM,
+    update(time) {
+      const t = ((time % dur) + dur) % dur;
+      for (let i = 0; i < n; i++) {
+        const b = bones[i];
+        const tr = tracks[i];
+        let px = b.position[0], py = b.position[1], pz = b.position[2];
+        let q = b.quaternion;
+        if (tr) {
+          if (tr.positionTimes && tr.positionTimes.length > 1) {
+            sampleTrack(tr.positionTimes, tr.positions, 3, t, posOut);
+            px = posOut[0]; py = posOut[1]; pz = posOut[2];
+          } else if (tr.positions && tr.positions.length >= 3) {
+            px = tr.positions[0]; py = tr.positions[1]; pz = tr.positions[2];
+          }
+          if (tr.quaternionTimes && tr.quaternionTimes.length > 1) {
+            const times = tr.quaternionTimes, vals = tr.quaternions, len = times.length;
+            let idx = 0;
+            while (idx + 2 < len && times[idx + 1] < t) idx++;
+            const t0 = times[idx], t1 = times[Math.min(len - 1, idx + 1)];
+            const u = (t - t0) / Math.max(1e-8, t1 - t0);
+            q0[0] = vals[idx*4]; q0[1] = vals[idx*4+1]; q0[2] = vals[idx*4+2]; q0[3] = vals[idx*4+3];
+            const ni = Math.min(len - 1, idx + 1);
+            q1[0] = vals[ni*4]; q1[1] = vals[ni*4+1]; q1[2] = vals[ni*4+2]; q1[3] = vals[ni*4+3];
+            slerp(q0, q1, u, qOut);
+            q = qOut;
+          } else if (tr.quaternions && tr.quaternions.length >= 4) {
+            q = tr.quaternions;
+          }
+        }
+        mat4FromTQ(px, py, pz, q, localMats[i]);
+      }
+      const worlds = computeBoneWorld(localMats);
+      for (let i = 0; i < n; i++) {
+        mat4Multiply(worlds[i], invRest[i], this.tmpM);
+        this.skinned.set(this.tmpM, i * 16);
+      }
+    },
+  };
+}
+function eyeFor(yaw, pitch, dist, target) {
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const fx = Math.sin(yaw) * cp, fy = sp, fz = Math.cos(yaw) * cp;
+  return { eye: [target[0] - fx * dist, target[1] - fy * dist, target[2] - fz * dist], target: target.slice() };
+}
+function computeViews() {
+  const views = {};
+  const spawnPad = padGridKey.get('2,6');
+  // pads closeup
+  const cp = padList[state.closeupPad] || padList[0];
+  const cpTarget = [cp.x, cp.y + 40, cp.z];
+  views.pads_closeup = eyeFor(state.camYaw, -0.62, 560, cpTarget);
+  // dancer view framed from the extracted actor bounds
+  if (dancer) {
+    const bb = dancer.bboxLocal;
+    const c = transformPoint(dancer.model, (bb[0]+bb[3])/2, (bb[1]+bb[4])/2, (bb[2]+bb[5])/2, [0,0,0]);
+    let hmax = 0;
+    for (let i = 0; i < 8; i++) {
+      const wx = i & 1 ? bb[3] : bb[0], wy = i & 2 ? bb[4] : bb[1], wz = i & 4 ? bb[5] : bb[2];
+      const w = transformPoint(dancer.model, wx, wy, wz, [0,0,0]);
+      const d = Math.hypot(w[0]-c[0], w[1]-c[1], w[2]-c[2]);
+      if (d > hmax) hmax = d;
+    }
+    const R = Math.max(2000, hmax);
+    const eye = [c[0] + R * 0.20, c[1] + R * 0.10, c[2] + R * 0.68];
+    views.dancer = { eye, target: c };
+    views.dancerInfo = { center: c, radius: R };
+  }
+  // exterior window / structure view: real extracted UE3 beech tree + house window frame outside the room
+  views.window = { eye: [-35200, 12000, 130000], target: [-35200, 8000, 112888] };
+  // room scale overview
+  {
+    let mnx = 1e9, mxx = -1e9, mnz = 1e9, mxz = -1e9;
+    for (const p of padList) { mnx = Math.min(mnx, p.x); mxx = Math.max(mxx, p.x); mnz = Math.min(mnz, p.z); mxz = Math.max(mxz, p.z); }
+    const ctr = [(mnx+mxx)/2, 60, (mnz+mxz)/2];
+    const span = Math.hypot(mxx-mnx, mxz-mnz);
+    views.room_scale = eyeFor(state.camYaw, -0.72, span * 1.45, ctr);
+  }
+  state.views = views;
+}
+function setView(name) {
+  state.viewName = name;
+  if (name === 'spawn' || !state.views[name]) state.viewOverride = null;
+  else state.viewOverride = state.views[name];
+  return !!state.viewOverride || name === 'spawn';
+}
+
 // ---------- render loop ----------
 const camTarget = [0, 0, 0];
 const camEye = [0, 0, 0];
@@ -673,6 +1142,7 @@ const UP = [0, 1, 0];
 let viewProj = null;
 const _proj = new Float32Array(16), _view = new Float32Array(16), _vp = new Float32Array(16);
 const _gTrans = new Float32Array(16), _gRot = new Float32Array(16), _gScale = new Float32Array(16), _gModel = new Float32Array(16), _gOut = new Float32Array(16);
+const _gR2 = new Float32Array(16), _gR3 = new Float32Array(16);
 const GOAT_COLOR = [1.55, 1.5, 1.42];
 const lightDir = [0.35, 0.8, 0.45];
 const IDENTITY4 = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
@@ -688,12 +1158,17 @@ function renderFrame(dt) {
 
   const g = state.goat;
   const groundY = 35.8;
-  camTarget[0] = g.x; camTarget[1] = groundY + g.y + 75; camTarget[2] = g.z;
-  const cp = Math.cos(state.camPitch), sp = Math.sin(state.camPitch);
-  const fx = Math.sin(state.camYaw) * cp, fy = sp, fz = Math.cos(state.camYaw) * cp;
-  camEye[0] = camTarget[0] - fx * state.camDist;
-  camEye[1] = camTarget[1] - fy * state.camDist;
-  camEye[2] = camTarget[2] - fz * state.camDist;
+  if (state.viewOverride) {
+    camEye[0] = state.viewOverride.eye[0]; camEye[1] = state.viewOverride.eye[1]; camEye[2] = state.viewOverride.eye[2];
+    camTarget[0] = state.viewOverride.target[0]; camTarget[1] = state.viewOverride.target[1]; camTarget[2] = state.viewOverride.target[2];
+  } else {
+    camTarget[0] = g.x; camTarget[1] = groundY + g.y + state.camTargetYOff; camTarget[2] = g.z;
+    const cp = Math.cos(state.camPitch), sp = Math.sin(state.camPitch);
+    const fx = Math.sin(state.camYaw) * cp, fy = sp, fz = Math.cos(state.camYaw) * cp;
+    camEye[0] = camTarget[0] - fx * state.camDist;
+    camEye[1] = camTarget[1] - fy * state.camDist;
+    camEye[2] = camTarget[2] - fz * state.camDist;
+  }
 
   const proj = mat4Perspective(state.vfov, w / h, 4, 120000, _proj);
   const view = mat4LookAt(camEye, camTarget, UP, _view);
@@ -715,6 +1190,7 @@ function renderFrame(dt) {
       gl.bindVertexArray(d.vao);
       gl.uniform3fv(U.basic.color, d.color);
       gl.uniform1f(U.basic.shade, d.shade);
+      gl.uniform1f(U.basic.alphaTest, d.masked ? 1.0 : 0.0);
       gl.uniform2f(U.basic.uvScale, d.uvScale[0], d.uvScale[1]);
       if (d.tex) {
         gl.bindTexture(gl.TEXTURE_2D, d.tex);
@@ -729,11 +1205,90 @@ function renderFrame(dt) {
     }
   }
 
+  // Physics props from extracted UE3 meshes (4 rigid bodies, collide with floor/goat/each other)
+  gl.useProgram(basicProg);
+  gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
+  gl.uniform1f(U.basic.alphaTest, 0.0);
+  gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
+  gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
+  gl.uniform3fv(U.basic.light, lightDir);
+  gl.uniform1i(U.basic.tex, 0);
+  gl.activeTexture(gl.TEXTURE0);
+  for (const p of physicsProps) {
+    if (!p.mesh) continue;
+    mat4Translate(p.x, p.y, p.z, _gTrans);
+    mat4RotateY(p.ang, _gRot);
+    mat4Scale(p.scl, p.scl, p.scl, _gScale);
+    mat4Multiply(_gRot, _gScale, _gR2);
+    mat4Multiply(_gTrans, _gR2, _gOut);
+    gl.uniformMatrix4fv(U.basic.model, false, _gOut);
+    gl.uniform3fv(U.basic.color, p.color);
+    gl.uniform1f(U.basic.shade, 0.35);
+    gl.uniform2f(U.basic.uvScale, 1, 1);
+    const sub = p.mesh.subs[0];
+    if (sub) {
+      if (p.tex) { gl.bindTexture(gl.TEXTURE_2D, p.tex); gl.uniform1f(U.basic.useTex, 1.0); }
+      else gl.uniform1f(U.basic.useTex, 0.0);
+      gl.bindVertexArray(p.mesh.subs[0].vao);
+      gl.drawElements(gl.TRIANGLES, sub.count, sub.type, 0);
+    }
+  }
+
+  // Authentic extracted UE3 CasualMan dancing NPC (GPU skinning, Partyboy clip)
+  if (dancer) {
+    dancer.update(performance.now() / 1000);
+    gl.useProgram(dancerProg);
+    gl.uniformMatrix4fv(U.dancer.vp, false, viewProj);
+    gl.uniformMatrix4fv(U.dancer.model, false, dancer.model);
+    gl.uniformMatrix4fv(U.dancer.bones, false, dancer.skinned);
+    gl.uniform3fv(U.dancer.light, lightDir);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, dancer.tex);
+    gl.uniform1i(U.dancer.tex, 0);
+    gl.bindVertexArray(dancer.vao);
+    gl.drawElements(gl.TRIANGLES, dancer.count, dancer.type, 0);
+    // project dancer bounds to screen for debug diagnostics
+    const bb = dancer.bboxLocal;
+    let minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
+    const pw = [0,0,0,0];
+    for (let ci = 0; ci < 8; ci++) {
+      const bx = ci & 1 ? bb[3] : bb[0], by = ci & 2 ? bb[4] : bb[1], bz = ci & 4 ? bb[5] : bb[2];
+      transformPoint(dancer.model, bx, by, bz, pw);
+      const cx = viewProj[0]*pw[0] + viewProj[4]*pw[1] + viewProj[8]*pw[2] + viewProj[12];
+      const cy = viewProj[1]*pw[0] + viewProj[5]*pw[1] + viewProj[9]*pw[2] + viewProj[13];
+      const cw = viewProj[3]*pw[0] + viewProj[7]*pw[1] + viewProj[11]*pw[2] + viewProj[15];
+      if (cw <= 0.001) continue;
+      const sx = (cx / cw * 0.5 + 0.5) * w;
+      const sy = (1 - (cy / cw * 0.5 + 0.5)) * h;
+      if (sx < minx) minx = sx; if (sx > maxx) maxx = sx;
+      if (sy < miny) miny = sy; if (sy > maxy) maxy = sy;
+    }
+    if (maxx > minx && maxy > miny) {
+      const padPx = 0.06 * Math.max(maxx - minx, maxy - miny);
+      const x0 = Math.max(0, Math.floor(minx - padPx)), y0 = Math.max(0, Math.floor(miny - padPx));
+      const x1 = Math.min(w, Math.ceil(maxx + padPx)), y1 = Math.min(h, Math.ceil(maxy + padPx));
+      state.dancerScreenBBox = [x0, y0, x1 - x0, y1 - y0];
+    }
+  }
+
   // Authentic goat mesh
   if (goatModel) {
+    gl.useProgram(basicProg);
+    gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
+    gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
+    gl.uniform3fv(U.basic.light, lightDir);
+    gl.uniform1f(U.basic.alphaTest, 0.0);
+    gl.uniform1i(U.basic.tex, 0);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(goatModel.subs[0].vao);
     mat4Translate(g.x, groundY + g.y + 48.5, g.z, _gTrans);
     mat4RotateY(g.yaw + Math.PI, _gRot);
+    if (state.ragdoll) {
+      mat4RotateZ(g.roll || 0, _gR2);
+      mat4Multiply(_gRot, _gR2, _gModel);
+      mat4RotateX(g.pitch || 0, _gR3);
+      mat4Multiply(_gModel, _gR3, _gRot);
+    }
     mat4Scale(1.05, 1.05, 1.05, _gScale);
     mat4Multiply(_gRot, _gScale, _gModel);
     mat4Multiply(_gTrans, _gModel, _gOut);
@@ -746,7 +1301,7 @@ function renderFrame(dt) {
     gl.drawElements(gl.TRIANGLES, goatModel.subs[0].count, goatModel.subs[0].type, 0);
   }
 
-  // 64 authentic pad keycaps, instanced (base + lit overlays)
+  // 64 authentic pad keycaps, instanced (base + lit overlays) using authentic pad base/text textures
   gl.useProgram(padProg);
   gl.uniformMatrix4fv(U.pad.vp, false, viewProj);
   gl.uniform1f(U.pad.pulse, state.beatPulse);
@@ -780,10 +1335,13 @@ function animate(now) {
 }
 
 async function init() {
-  const ab = await fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); });
+  const [ab, dancerData] = await Promise.all([
+    fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
+    fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
+  ]);
   scene = parseScene(ab);
   // Load every material texture referenced by the authentic world in parallel,
-  // plus the three pad composite masks and the goat skin.
+  // plus the 64-tile pad atlas and the goat skin.
   const jobs = [
     ['pad_base', 'assets/pad_base.webp', 0.5],
     ['pad_text01', 'assets/pad_text01.webp', 0.5],
@@ -806,6 +1364,8 @@ async function init() {
   setupMeshesInstancing();
   buildStaticDraws(scene);
   goatModel = scene.meshes['Goat'];
+  padAtlasTex = textures.pad_atlas;
+  buildDancer(dancerData);
   const catCounts = {};
   for (const p of padList) catCounts[p.cat] = (catCounts[p.cat] || 0) + 1;
   state.padCount = padList.length;
@@ -814,15 +1374,20 @@ async function init() {
   state.staticDrawCount = staticDraws.length;
   state.worldMeshes = Object.keys(scene.header.meshes);
   state.textureCount = Object.keys(textures.byName).length;
+  state.padTexturesUnique = (scene.header.meta && scene.header.meta.padAtlasUnique) || 0;
+  state.dancerBones = dancerData.bones.length;
+  state.worldMeta = scene.header.meta || {};
 
   const cam = scene.header.camera || {};
   state.camYaw = (cam.yawDeg ?? -118.24) * Math.PI / 180;
-  state.camPitch = (cam.pitchDeg ?? -16.875) * Math.PI / 180;
-  state.camDist = cam.dist ?? 465;
+  state.camPitch = -15.875 * Math.PI / 180;
+  state.camDist = 495;
+  state.camTargetYOff = 45;
   const hfov = (cam.hfovDeg ?? 70) * Math.PI / 180;
   state.vfov = 2 * Math.atan(Math.tan(hfov / 2) * 720 / 1280);
   state.goat.x = scene.header.spawn ? scene.header.spawn[0] : 14321.0859375;
   state.goat.z = scene.header.spawn ? scene.header.spawn[1] : 15374.7109375;
+  state.spawnX = state.goat.x; state.spawnZ = state.goat.z;
 
   // Goat starts on the authored PlayerStart pad (MELODY, grid 2,6) active, matching the reference.
   const spawnPad = padGridKey.get('2,6');
@@ -836,12 +1401,71 @@ async function init() {
   if (q.has('pitch')) state.camPitch = parseFloat(q.get('pitch')) * Math.PI / 180;
   if (q.has('dist')) state.camDist = parseFloat(q.get('dist'));
   state.goat.yaw = state.camYaw;
+  setupTriggerKeys();
+  initPhysicsProps();
+  computeViews();
   updateLitInstances();
 
   const dbg = gl.getExtension('WEBGL_debug_renderer_info');
   state.renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
   state.version = gl.getParameter(gl.VERSION);
   window.__launchpad = state;
+  window.__setView = setView;
+  window.__preparePadView = () => {
+    state.active.clear();
+    updateLitInstances();
+    setView('pads_closeup');
+    return { padIndex: state.closeupPad, pad: padList[state.closeupPad] };
+  };
+  window.__getView = () => ({ name: state.viewName, override: state.viewOverride });
+  window.__activatePad = (idx) => {
+    const p = padList[idx];
+    if (!p) return null;
+    activatePad(p, 'eval');
+    return { index: p.index, cat: p.cat, audioKey: p.audioKey, active: state.active.has(p.index) };
+    };
+  window.__padCatalog = () => padList.map(p => ({ index: p.index, cat: p.cat, audioKey: p.audioKey }));
+  window.__resetSpawn = (keepActive) => {
+    state.goat.x = state.spawnX; state.goat.z = state.spawnZ; state.goat.y = 0; state.goat.vx = 0; state.goat.vz = 0; state.goat.vy = 0;
+    state.ragdoll = false; state.ragdollStart = null;
+    state.camYaw = (scene.header.camera.yawDeg ?? -118.24) * Math.PI / 180;
+    state.camPitch = -15.875 * Math.PI / 180;
+    state.camDist = 495;
+    state.camTargetYOff = 45;
+    state.goat.yaw = state.camYaw;
+    state.active.clear();
+    const sp = padGridKey.get('2,6');
+    if (sp) state.active.add(sp.index);
+    updateLitInstances();
+    setView('spawn');
+  };
+  window.__clearActive = () => { state.active.clear(); updateLitInstances(); };
+  window.__setCustomView = (eye, target) => { state.viewName = 'custom'; state.viewOverride = { eye, target }; };
+  window.__setCam = (o) => {
+    if (o.yaw !== undefined) state.camYaw = o.yaw * Math.PI / 180;
+    if (o.pitch !== undefined) state.camPitch = o.pitch * Math.PI / 180;
+    if (o.dist !== undefined) state.camDist = o.dist;
+    if (o.ty !== undefined) state.camTargetYOff = o.ty;
+    if (o.tx !== undefined) state.camTargetX = o.tx;
+    if (o.tz !== undefined) state.camTargetZ = o.tz;
+    state.viewOverride = null; state.viewName = 'spawn';
+  };
+  window.__parityInfo = () => ({
+    padCount: padList.length,
+    uniquePadTextures: state.padTexturesUnique || 0,
+    uniqueAudioClips: new Set(padList.map(p => p.audioKey)).size,
+    audioBuffers: state.audio.buffers.size,
+    worldActors: state.worldActorCount,
+    meta: state.worldMeta,
+    dancerBones: state.dancerBones,
+    dancerMeshSource: dancer ? 'extracted_ue3' : 'missing',
+    dancerBBox: state.dancerScreenBBox.slice(),
+    physicsBodies: state.physicsBodies,
+    ragdollTested: state.ragdollTested,
+    goatDisplacement: state.goatDisplacement,
+  });
+
+  window.__debugGL = () => ({ bonesLoc0: gl.getUniformLocation(dancerProg,'uBones[0]'), bonesLocBase: gl.getUniformLocation(dancerProg,'uBones'), bonesLoc42: gl.getUniformLocation(dancerProg,'uBones[42]'), storedNull: U.dancer.bones===null, err: gl.getError(), dancerTex: !!(dancer && dancer.tex), vao: !!(dancer && dancer.vao), count: dancer && dancer.count });
   state.inputLog = [];
   lastTime = performance.now();
   requestAnimationFrame(animate);
