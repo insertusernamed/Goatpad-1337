@@ -8,6 +8,8 @@ const gl = canvas.getContext('webgl2', {
   powerPreference: 'high-performance', preserveDrawingBuffer: false,
 });
 if (!gl) { loadingEl.textContent = 'WebGL2 is required'; throw new Error('no webgl2'); }
+const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic') || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
+const maxAniso = anisoExt ? Math.min(16, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) : 0;
 
 // ---------- small mat4 / vec helpers (column-major) ----------
 function mat4Perspective(fovy, aspect, near, far, out) {
@@ -190,7 +192,7 @@ void main() {
   gl_Position = uVP * vec4(wp, 1.0);
 }`;
 const padFS = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 in vec4 vColor;
 in vec4 vParams;
@@ -206,6 +208,7 @@ void main() {
   int ch = int(vParams.x + 0.5);
   float v = ch == 0 ? (vParams.z < 0.5 ? texture(uText0, uv).r : texture(uText1, uv).r)
           : (ch == 1 ? txt.g : txt.b);
+  v = smoothstep(0.10, 0.55, v);
   vec3 comp = pow(max(b.rgb, vec3(0.0)), vec3(vParams.y)) * (1.0 - v);
   vec3 tint = pow(max(vColor.rgb, vec3(0.0)), vec3(1.0 / 2.2));
   vec3 col = comp * tint;
@@ -232,7 +235,7 @@ void main() {
   vec4 lp = S * vec4(aPos, 1.0);
   vec4 wp = uModel * lp;
   vNorm = mat3(uModel) * mat3(S) * aNorm;
-  vUv = aUv;
+  vUv = vec2(aUv.x, 1.0 - aUv.y);
   gl_Position = uVP * wp;
 }`;
 const dancerFS = `#version 300 es
@@ -250,7 +253,8 @@ void main() {
 
 const basicProg = makeProgram(basicVS, basicFS, 'basic');
 const padProg = makeProgram(padVS, padFS, 'pad');
-const dancerProg = makeProgram(dancerVS, dancerFS, 'dancer');
+const _dqp = new URLSearchParams(location.search).get('dq') || '';
+const dancerProg = makeProgram(_dqp.includes('noskin') ? dancerVS.replace('vec4 lp = S * vec4(aPos, 1.0);', 'vec4 lp = vec4(aPos, 1.0);') : dancerVS, dancerFS, 'dancer');
 const U = {
   basic: {
     vp: gl.getUniformLocation(basicProg, 'uVP'), model: gl.getUniformLocation(basicProg, 'uModel'),
@@ -284,6 +288,7 @@ async function loadTexture(url, fallback = [128, 128, 128, 255]) {
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    if (anisoExt && maxAniso > 0) gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
     bmp.close?.();
@@ -994,22 +999,21 @@ function buildDancer(data) {
 
   const bones = data.bones;
   const n = bones.length;
+  const DQ = new URLSearchParams(location.search).get('dq') || '';
+  if (DQ.includes('conj')) {
+    for (let i = 1; i < n; i++) { const q = bones[i].quaternion; q[0] = -q[0]; q[1] = -q[1]; q[2] = -q[2]; }
+    for (const tr of data.animation.tracks) {
+      const bi = typeof tr.bone === 'number' ? tr.bone : bones.findIndex(b => b.name === tr.bone);
+      if (bi > 0 && tr.quaternions) for (let k = 0; k < tr.quaternions.length; k += 4) { tr.quaternions[k] = -tr.quaternions[k]; tr.quaternions[k+1] = -tr.quaternions[k+1]; tr.quaternions[k+2] = -tr.quaternions[k+2]; }
+    }
+  }
   const restLocal = bones.map(b => mat4FromTQ(b.position[0], b.position[1], b.position[2], b.quaternion));
   function computeBoneWorld(locals) {
     const worlds = new Array(n);
-    const visiting = new Uint8Array(n);
-    const solve = (i) => {
-      if (worlds[i]) return worlds[i];
-      const b = bones[i];
-      const p = (b.parent >= 0 && b.parent !== i && b.parent < n) ? b.parent : -1;
-      if (p < 0) worlds[i] = locals[i];
-      else {
-        if (visiting[p]) worlds[i] = locals[i];
-        else { visiting[i] = 1; worlds[i] = mat4Multiply(solve(p), locals[i]); }
-      }
-      return worlds[i];
-    };
-    for (let i = 0; i < n; i++) solve(i);
+    for (let i = 0; i < n; i++) {
+      const p = bones[i].parent;
+      worlds[i] = (i === 0 || p < 0 || p >= i) ? locals[i] : mat4Multiply(worlds[p], locals[i]);
+    }
     return worlds;
   }
   const restWorld = computeBoneWorld(restLocal);
@@ -1061,11 +1065,13 @@ function buildDancer(data) {
     return out;
   }
   const posOut = new Float32Array(3), q0 = new Float32Array(4), q1 = new Float32Array(4), qOut = new Float32Array(4);
+  window.__dancerRef = () => dancer;
   dancer = {
     vao, count: sub.count, type: sub.type, tex: (textures.byName || {})['GSTFS_Dif_01'] || null,
     model: new Float32Array(data.model), bboxLocal: data.bboxLocal, data, bones, n, tracks, dur,
     restLocal, localMats, skinned: new Float32Array(n * 16), tmpM,
     update(time) {
+      if (DQ.includes('ident')) { for (let i = 0; i < n; i++) { this.skinned.fill(0, i*16, i*16+16); this.skinned[i*16]=this.skinned[i*16+5]=this.skinned[i*16+10]=this.skinned[i*16+15]=1; } return; }
       const t = ((time % dur) + dur) % dur;
       for (let i = 0; i < n; i++) {
         const b = bones[i];
