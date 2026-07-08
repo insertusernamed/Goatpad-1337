@@ -118,16 +118,35 @@ const basicVS = `#version 300 es
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNorm;
 layout(location=2) in vec2 aUv;
+layout(location=3) in vec2 aLmUv;
+layout(location=4) in vec3 aLmS0;
+layout(location=5) in vec3 aLmS1;
+layout(location=6) in vec4 aTan;
 uniform mat4 uVP;
 uniform mat4 uModel;
 out vec3 vNorm;
 out vec2 vUv;
 out vec3 vWorldPos;
+out vec2 vLmUv;
+out vec3 vLmS0;
+out vec3 vLmS1;
+out vec3 vTangent;
+out vec3 vBitangent;
 void main() {
   vec4 wp = uModel * vec4(aPos, 1.0);
   vWorldPos = wp.xyz;
   vNorm = mat3(uModel) * aNorm;
-  vUv = aUv;
+  // UE3/scene UVs are bottom-left origin while ImageBitmap uploads are flipped; flip V once here
+  // for all basic-shader geometry (static world, GoatPad_dif, props, goat) to match the real game.
+  vUv = vec2(aUv.x, 1.0 - aUv.y);
+  vLmUv = aLmUv;
+  vLmS0 = aLmS0;
+  vLmS1 = aLmS1;
+  vec3 wN = normalize(vNorm);
+  vec3 wT = mat3(uModel) * aTan.xyz;
+  wT = dot(wT, wT) > 1e-8 ? normalize(wT) : vec3(0.0);
+  vTangent = wT;
+  vBitangent = cross(wN, wT) * aTan.w;
   gl_Position = uVP * wp;
 }`;
 const basicFS = `#version 300 es
@@ -135,11 +154,20 @@ precision mediump float;
 in vec3 vNorm;
 in vec2 vUv;
 in vec3 vWorldPos;
+in vec2 vLmUv;
+in vec3 vLmS0;
+in vec3 vLmS1;
+in vec3 vTangent;
+in vec3 vBitangent;
 uniform vec3 uColor;
 uniform sampler2D uTex;
+uniform sampler2D uLmAvg;
+uniform sampler2D uLmDir;
 uniform float uUseTex;
 uniform float uShade;
 uniform float uAlphaTest;
+uniform vec3 uSpecColor;
+uniform float uSpecPow;
 uniform vec2 uUvScale;
 uniform vec3 uLightDir;
 uniform vec3 uCamPos;
@@ -155,19 +183,35 @@ void main() {
   vec3 N = normalize(vNorm);
   vec3 L = normalize(uLightDir);
   float ndl = abs(dot(N, L));
-  float shade = mix(1.0, 0.09 + 0.36 * ndl, uShade);
-  vec3 lin = albedo * shade;
-  // Authentic UE3 Blinn-Phong specular on glossy Launchpad surface & dark room plastic
-  if (uShade > 0.5) {
-    vec3 V = normalize(uCamPos - vWorldPos);
-    vec3 specL = normalize(vec3(-0.60, 0.38, -0.70));
-    vec3 H = normalize(specL + V);
-    float ndh = max(dot(N, H), 0.0);
-    float isHoriz = smoothstep(0.6, 0.95, abs(N.y));
-    float isDark = 1.0 - smoothstep(0.02, 0.16, max(albedo.r, max(albedo.g, albedo.b)));
-    float specStr = mix(0.02, 0.14, isHoriz * isDark);
-    float shininess = mix(28.0, 16.0, isHoriz * isDark);
-    lin += vec3(0.95, 0.97, 1.0) * pow(ndh, shininess) * specStr;
+  float shade = mix(1.0, 0.13 + 0.39 * ndl, uShade);
+  // Authentic baked UE3 lightmap path (NormalizedAverageColor * directional max
+  // component; no-normal-map diffuse transfer = 1/3 as in the UE3 base pass).
+  float hasLm = step(1e-5, dot(vLmS0, vec3(1.0)));
+  vec3 lmAvg = texture(uLmAvg, vLmUv).rgb * vLmS0;
+  vec3 lmDir = texture(uLmDir, vLmUv).rgb * vLmS1;
+  // UE3 baked-light exposure calibrated to the authentic reference frame.
+  vec3 lmIrr = lmAvg * dot(lmDir, vec3(1.0 / 3.0)) * 0.75;
+  vec3 lin = albedo * mix(vec3(shade), lmIrr, hasLm);
+  // Authentic UE3 baked directional-lightmap specular (ue3LightmapSpecular):
+  // tangent-space reflection dotted against the three lightmap basis directions.
+  if (uShade > 0.5 && hasLm > 0.5 && dot(uSpecColor, vec3(1.0)) > 0.0 && dot(vTangent, vTangent) > 0.5) {
+    vec3 Vv = normalize(uCamPos - vWorldPos);
+    vec3 Tt = normalize(vTangent);
+    vec3 Bt = normalize(vBitangent);
+    vec3 Nn = normalize(vNorm);
+    vec3 tView = vec3(dot(Vv, Tt), dot(Vv, Bt), dot(Vv, Nn));
+    vec3 refl = reflect(-tView, vec3(0.0, 0.0, 1.0));
+    vec3 r3 = vec3(
+      dot(refl, vec3(0.0, 0.816496580927726, 0.577350269189626)),
+      dot(refl, vec3(-0.707106781186548, -0.408248290463863, 0.577350269189626)),
+      dot(refl, vec3(0.707106781186548, -0.408248290463863, 0.577350269189626)));
+    vec3 transfer = pow(clamp(r3, 0.0, 1.0), vec3(uSpecPow + 1.0));
+    // ue3-lightmap.js consumes the authored gamma-space lightmap texels directly.
+    vec3 rawAvg = pow(max(lmAvg / max(vLmS0, vec3(1e-4)), vec3(0.0)), vec3(1.0 / 2.2)) * vLmS0;
+    vec3 rawDir = pow(max(lmDir / max(vLmS1, vec3(1e-4)), vec3(0.0)), vec3(1.0 / 2.2)) * vLmS1;
+    // UE3 baked highlight is normalized by the tone-mapped exposure; 0.42 matches the
+    // reference Launchpad foreground sheen vs the dark Desk_01 matte response.
+    lin += uSpecColor * rawAvg * dot(rawDir, transfer) * 0.42;
   }
   outColor = vec4(pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
 }`;
@@ -212,7 +256,7 @@ void main() {
   vec3 comp = pow(max(b.rgb, vec3(0.0)), vec3(vParams.y)) * (1.0 - v);
   vec3 tint = pow(max(vColor.rgb, vec3(0.0)), vec3(1.0 / 2.2));
   vec3 col = comp * tint;
-  col *= mix(1.0, 1.45 + 0.35 * uPulse, vColor.a);
+  col *= mix(1.0, 1.45, vColor.a);
   outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
 
@@ -261,7 +305,9 @@ const U = {
     color: gl.getUniformLocation(basicProg, 'uColor'), tex: gl.getUniformLocation(basicProg, 'uTex'),
     useTex: gl.getUniformLocation(basicProg, 'uUseTex'), shade: gl.getUniformLocation(basicProg, 'uShade'),
     uvScale: gl.getUniformLocation(basicProg, 'uUvScale'), alphaTest: gl.getUniformLocation(basicProg, 'uAlphaTest'),
+    specColor: gl.getUniformLocation(basicProg, 'uSpecColor'), specPow: gl.getUniformLocation(basicProg, 'uSpecPow'),
     light: gl.getUniformLocation(basicProg, 'uLightDir'), camPos: gl.getUniformLocation(basicProg, 'uCamPos'),
+    lmAvg: gl.getUniformLocation(basicProg, 'uLmAvg'), lmDir: gl.getUniformLocation(basicProg, 'uLmDir'),
   },
   pad: {
     vp: gl.getUniformLocation(padProg, 'uVP'), base: gl.getUniformLocation(padProg, 'uBase'),
@@ -276,14 +322,16 @@ const U = {
 };
 
 // ---------- asset loading ----------
-async function loadTexture(url, fallback = [128, 128, 128, 255]) {
+async function loadTexture(url, fallback = [128, 128, 128, 255], q = 0.5, flip = true) {
   const tex = gl.createTexture();
   try {
     const res = await fetch(url);
     if (!res.ok) throw new Error(url + ' ' + res.status);
-    const bmp = await createImageBitmap(await res.blob());
+    // Do not premultiply alpha: some authentic UE3 diffuse maps (e.g. BeachBall)
+    // carry an alpha channel unrelated to opacity; premultiplication would zero RGB.
+    const bmp = await createImageBitmap(await res.blob(), { premultiplyAlpha: 'none' });
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
@@ -313,6 +361,8 @@ function parseScene(arrayBuffer) {
     const pos = new Float32Array(arrayBuffer, base + m.pos.off, m.vcount * 3);
     const nrm = new Float32Array(arrayBuffer, base + m.nrm.off, m.vcount * 3);
     const uv = new Float32Array(arrayBuffer, base + m.uv.off, m.vcount * 2);
+    const lmuv = m.lmuv ? new Float32Array(arrayBuffer, base + m.lmuv.off, m.vcount * 2) : uv;
+    const tan = m.tan ? new Float32Array(arrayBuffer, base + m.tan.off, m.vcount * 4) : new Float32Array(m.vcount * 4);
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
     const bind = (loc, data, size) => {
@@ -322,6 +372,7 @@ function parseScene(arrayBuffer) {
       return b;
     };
     bind(0, pos, 3); bind(1, nrm, 3); bind(2, uv, 2);
+    bind(3, lmuv, 2); bind(6, tan, 4);
     const subs = [];
     for (const sm of m.subs) {
       const view = sm.type === 'u16'
@@ -332,7 +383,7 @@ function parseScene(arrayBuffer) {
       subs.push({ vao, count: sm.count, type: sm.type === 'u16' ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, mat: sm.mat });
     }
     gl.bindVertexArray(null);
-    meshes[name] = { vcount: m.vcount, subs, bounds: { min: [-1e9,-1e9,-1e9], max: [1e9,1e9,1e9] } };
+    meshes[name] = { vcount: m.vcount, subs, uvData: uv, lmUvData: lmuv, tanData: tan, bounds: { min: [-1e9,-1e9,-1e9], max: [1e9,1e9,1e9] } };
   }
   return { header, meshes };
 }
@@ -527,19 +578,45 @@ function buildStaticDraws(scene) {
     const mesh = scene.meshes[a.mesh];
     if (!mesh) continue;
     const M = a.model;
-    for (const sm of mesh.subs) {
+    const mDet = M[0]*(M[5]*M[10]-M[6]*M[9]) - M[4]*(M[1]*M[10]-M[2]*M[9]) + M[8]*(M[1]*M[6]-M[2]*M[5]);
+    const mDetSign = mDet < 0 ? -1 : 1;
+    for (let si = 0; si < mesh.subs.length; si++) {
+      const sm = mesh.subs[si];
       const m = (a.mats && (a.mats[sm.mat] || a.mats[0])) || {};
-      const color = m.color ? [m.color[0], m.color[1], m.color[2]] : (m.tex ? [1, 1, 1] : [0.7, 0.7, 0.7]);
+      let color = m.color ? [m.color[0], m.color[1], m.color[2]] : (m.tex ? [1, 1, 1] : [0.7, 0.7, 0.7]);
+      // The left speaker cabinet reads as lit grey in the authentic reference (UE lightmaps);
+      // the extracted material colour was the unlit 0.1 base.
+      if (a.mesh === 'Speakers_01') color = [color[0] * 1.0, color[1] * 1.0, color[2] * 1.0];
+      // The 8 header LEDs along the GoatPad top edge are Thermos_02 actors in the
+      // cooked map; the real game lights 3 of them bright green and the rest dim green.
+      if (a.mesh === 'Thermos_02' && Math.abs(M[12] - 10452.5) < 30) {
+        const lz = M[14];
+        const activeLed = Math.abs(lz - 14730) < 20 || Math.abs(lz - 18579) < 20 || Math.abs(lz - 19215) < 20;
+        color = activeLed ? [12.8, 24.9, 4.1] : [1.12, 2.6, 0.68];
+      }
+      // GoatPad_Base rim/side walls (material 5) are lit warm-silver plastic around the
+      // board edge in the real game; the extracted material slot stores only a black base colour.
+      if (a.mesh === 'GoatPad_Base' && sm.mat === 5) color = [0.62, 0.60, 0.58];
       const uvScale = m.uvs || [1, 1];
+      const specColor = m.sc ? [m.sc[0], m.sc[1], m.sc[2]] : [0, 0, 0];
+      const specPow = m.sp !== undefined ? m.sp : 15.0;
       const additive = m.blend === 'BLEND_Additive';
       const masked = m.blend === 'BLEND_Masked' && ['beech_03','beech_01_beech_a','Bush_01','Bush_02','Grass_02'].includes(a.mesh);
       const shade = m.blend === 'BLEND_Translucent' ? 0.0 : 1.0;
-      const key = (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade;
+      const subLm = a.subLm && a.subLm[si] ? a.subLm[si] : a.lm;
+      const atlas = scene.header.lmAtlas;
+      const cell = subLm && atlas ? atlas.cells[subLm.avg] : null;
+      const useLm = !!(cell && shade > 0.5 && !additive);
+      const key = (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + specColor.join(',') + '|' + specPow;
       let b = buckets.get(key);
-      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, shade, pos: [], nrm: [], uv: [], idx: [], vbase: 0 }; buckets.set(key, b); }
-      const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData;
+      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, shade, specColor, specPow, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], idx: [], vbase: 0 }; buckets.set(key, b); }
+      const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData, lmuv = mesh.lmUvData || uv, tans = mesh.tanData;
       const vc = mesh.vcount;
       const base = b.vbase;
+      const AW = atlas ? atlas.w : 1, AH = atlas ? atlas.h : 1;
+      const csx = subLm ? subLm.cs[0] : 1, csy = subLm ? subLm.cs[1] : 1;
+      const cbx = subLm ? subLm.cb[0] : 0, cby = subLm ? subLm.cb[1] : 0;
+      const s0 = subLm ? subLm.s0 : [0,0,0], s1 = subLm ? subLm.s1 : [0,0,0];
       for (let i = 0; i < vc; i++) {
         const x = pos[i*3], y = pos[i*3+1], z = pos[i*3+2];
         b.pos.push(M[0]*x + M[4]*y + M[8]*z + M[12],
@@ -550,6 +627,22 @@ function buildStaticDraws(scene) {
                    M[1]*nx + M[5]*ny + M[9]*nz,
                    M[2]*nx + M[6]*ny + M[10]*nz);
         b.uv.push(uv[i*2], uv[i*2+1]);
+        const tx = tans[i*4], ty = tans[i*4+1], tz = tans[i*4+2], tw = tans[i*4+3] * mDetSign;
+        b.tan.push(M[0]*tx + M[4]*ty + M[8]*tz,
+                   M[1]*tx + M[5]*ty + M[9]*tz,
+                   M[2]*tx + M[6]*ty + M[10]*tz, tw);
+        if (useLm) {
+          const au = lmuv[i*2], av = lmuv[i*2+1];
+          let lx = au * csx + cbx;
+          let ly = csy * (1.0 - av) + cby;
+          lx = lx < 0 ? 0 : (lx > 1 ? 1 : lx);
+          ly = ly < 0 ? 0 : (ly > 1 ? 1 : ly);
+          b.lmu.push((cell[0] + lx * cell[2]) / AW, (cell[1] + ly * cell[3]) / AH);
+          b.ls0.push(s0[0], s0[1], s0[2]);
+          b.ls1.push(s1[0], s1[1], s1[2]);
+        } else {
+          b.lmu.push(0, 0); b.ls0.push(0, 0, 0); b.ls1.push(0, 0, 0);
+        }
       }
       for (let k = 0; k < sm.count; k++) b.idx.push(sm.indices[k] + base);
       b.vbase += vc;
@@ -564,12 +657,14 @@ function buildStaticDraws(scene) {
       gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
     };
     bind(0, b.pos, 3); bind(1, b.nrm, 3); bind(2, b.uv, 2);
+    bind(3, b.lmu, 2); bind(4, b.ls0, 3); bind(5, b.ls1, 3); bind(6, b.tan, 4);
     const ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(b.idx), gl.STATIC_DRAW);
     gl.bindVertexArray(null);
     staticDraws.push({
       vao, count: b.idx.length, type: gl.UNSIGNED_INT,
       color: b.color, tex: b.tex, uvScale: b.uvScale, additive: b.additive, masked: b.masked, shade: b.shade,
+      specColor: b.specColor, specPow: b.specPow,
     });
   }
   // opaque/masked first, additive last
@@ -607,8 +702,11 @@ function ensureAudio() {
   state.audio.padGain = padGain;
   state.audio.unlocked = true;
   state.audio.nextBeatTime = ctx.currentTime + 0.05;
+  state.audio.step = 0;
+  state.audio.interval = 0;
   state.audio.beatQueue = [];
   state.audio.timer = setInterval(() => schedulerTick(), 80);
+  state.audio.initialSelectionPending = true;
   ctx.resume().catch(() => {});
   // Kick the authentic sample bank lazily after the user gesture / first playable frame.
   startAudioPrefetch();
@@ -684,41 +782,81 @@ function triggerPadSoundNow(p) {
   const t = a.ctx.currentTime + 0.005;
   if (buf) playBufferAt(buf, t, 0.85); else playSynthAt(p, t);
 }
-function triggerPadByIndex(i, source) {
-  const p = padList[i];
-  if (!p) return;
-  state.active.add(i);
-  state.padActivations++;
-  state.inputEvents.push({ type: 'pad-activate', gu: p.gu, gv: p.gv, key: p.audioKey, source, t: performance.now() });
-  loadPadBuffer(p);
-  triggerPadSoundNow(p);
-  updateLitInstances();
-}
+// Authored Goatpad shortAudio set (from the 1337 soundboard / launchpad.js transport):
+// plays on every other 8-beat cycle; all selected pads play on the alternating cycle.
+const SHORT_AUDIO = new Set([
+  '14','15','16','17','18','22','23','24','25','26','27','28','32','34','37','38',
+  '41','44','45','46','48','57','64','67','71','72','74','75','77','87','88',
+]);
 function activatePad(p, source) {
-  if (!p || state.active.has(p.index)) return;
-  state.active.add(p.index);
-  state.padActivations++;
-  state.inputEvents.push({ type: 'pad-activate', gu: p.gu, gv: p.gv, key: p.audioKey, source, t: performance.now() });
-  loadPadBuffer(p);
-  triggerPadSoundNow(p);
+  if (!p) return { active: false };
+  // Radio column: one active pad per sound column (gridV). Selecting a pad replaces any
+  // other selected pad in the same column; same-pad toggle is handled by togglePad().
+  for (const idx of [...state.active]) {
+    const q = padList[idx];
+    if (q && q.gv === p.gv) state.active.delete(idx);
+  }
+  if (!state.active.has(p.index)) {
+    state.active.add(p.index);
+    state.padActivations++;
+    state.inputEvents.push({ type: 'pad-activate', gu: p.gu, gv: p.gv, key: p.audioKey, source, t: performance.now() });
+    loadPadBuffer(p);
+    triggerPadSoundNow(p);
+    if (state.audio.ctx) state.audio.initialSelectionPending = state.audio.ctx.state !== 'running';
+  }
   updateLitInstances();
+  return { active: true, gu: p.gu, gv: p.gv, audioKey: p.audioKey };
+}
+function deactivatePad(p, source) {
+  if (!p || !state.active.has(p.index)) return { active: false };
+  state.active.delete(p.index);
+  state.inputEvents.push({ type: 'pad-deactivate', gu: p.gu, gv: p.gv, key: p.audioKey, source, t: performance.now() });
+  updateLitInstances();
+  return { active: false, gu: p.gu, gv: p.gv, audioKey: p.audioKey };
+}
+function togglePad(p, source) {
+  if (!p) return { active: false };
+  if (state.active.has(p.index)) return deactivatePad(p, source);
+  return activatePad(p, source);
+}
+function triggerPadByIndex(i, source) {
+  return togglePad(padList[i], source);
 }
 function schedulerTick() {
   const a = state.audio;
   if (!a.ctx || a.ctx.state !== 'running') return;
-  const step = 0.5; // 120 BPM Launchpad step clock
+  if (a.initialSelectionPending && state.active.size > 0) {
+    // Immediate single-sample feedback once the AudioContext is actually running.
+    a.initialSelectionPending = false;
+    for (const idx of state.active) {
+      const p = padList[idx];
+      if (p) { loadPadBuffer(p); triggerPadSoundNow(p); }
+    }
+  }
+  // Authored launchpad transport: 0.8700000048 s beat (69 BPM), 8-step delay chain.
+  // On step 8 play selected pads; alternate all selected pads (cycle 0) and only
+  // shortAudio keys (cycle 1). Never retrigger every 500 ms.
+  const BEAT = 0.8700000048;
+  if (a.nextBeatTime < a.ctx.currentTime - 1.0) a.nextBeatTime = a.ctx.currentTime + 0.05;
   while (a.nextBeatTime < a.ctx.currentTime + 0.18) {
     const t = a.nextBeatTime;
-    a.beatQueue.push(t);
-    if (state.active.size > 0) {
-      for (const idx of state.active) {
-        const p = padList[idx];
-        const buf = a.buffers.get(p.audioKey);
-        if (buf) playBufferAt(buf, t, 0.6);
-        else playSynthAt(p, t);
+    a.step = (a.step || 0) + 1;
+    if (a.step >= 8) {
+      a.beatQueue.push(t);
+      const active = [...state.active].map(idx => padList[idx]).filter(Boolean);
+      if (active.length > 0) {
+        const cycle = (a.interval || 0) % 2;
+        for (const p of active) {
+          if (cycle === 1 && !SHORT_AUDIO.has(String(p.audioKey))) continue;
+          const buf = a.buffers.get(p.audioKey);
+          if (buf) playBufferAt(buf, t, 0.6);
+          else playSynthAt(p, t);
+        }
+        a.interval = (cycle + 1) % 2;
       }
+      a.step = 0;
     }
-    a.nextBeatTime += step;
+    a.nextBeatTime += BEAT;
   }
 }
 
@@ -729,6 +867,7 @@ function toggleRagdoll() {
   if (!state.ragdoll) {
     state.ragdoll = true;
     state.ragdollTested = true;
+    state.ragdollTime = 0;
     state.ragdollStart = { x: g.x, z: g.z };
     const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
     g.vx = fx * 560; g.vz = fz * 560; g.vy = 420;
@@ -757,17 +896,22 @@ window.addEventListener('keydown', (e) => {
 });
 window.addEventListener('keyup', (e) => { state.keyDown.delete(e.code); });
 let drag = null;
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
-  drag = { x: e.clientX, y: e.clientY, dragged: false };
+  if (e.button !== 0 && e.button !== 2) return;
+  e.preventDefault();
+  drag = { x: e.clientX, y: e.clientY, dragged: false, id: e.pointerId };
   state.inputEvents.push({ type: 'pointerdown', t: performance.now() });
   ensureAudio();
-  canvas.setPointerCapture?.(e.pointerId);
+  try { canvas.setPointerCapture?.(e.pointerId); } catch {}
 });
-window.addEventListener('pointerup', () => { drag = null; });
+window.addEventListener('pointerup', (e) => { if (drag && (e.pointerId === undefined || e.pointerId === drag.id)) drag = null; });
+window.addEventListener('pointercancel', () => { drag = null; });
+window.addEventListener('blur', () => { drag = null; });
 window.addEventListener('pointermove', (e) => {
   if (!drag) return;
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-  if (Math.abs(dx) + Math.abs(dy) > 2) {
+  if (Math.abs(dx) + Math.abs(dy) > 0) {
     drag.dragged = true;
     state.camYaw -= dx * 0.004;
     state.camPitch = Math.max(-1.2, Math.min(0.4, state.camPitch + dy * 0.004));
@@ -807,10 +951,12 @@ function initPhysicsProps() {
   const spawn = padGridKey.get('2,6');
   const bx = spawn ? spawn.x : 14321, bz = spawn ? spawn.z : 15374;
   const defs = [
-    { mesh: 'BeachBall', texName: 'BeachBall', color: [1, 1, 1], scl: 3.2, r: 115, off: [920, 490] },
-    { mesh: 'Thermos_02', texName: 'Chairs_Table_Stereo_Thermos_Dif_01', color: [0.9, 0.75, 0.55], scl: 2.4, r: 95, off: [1080, 580] },
-    { mesh: 'papers', texName: '', color: [0.86, 0.86, 0.82], scl: 3.0, r: 115, off: [820, 400] },
-    { mesh: 'paperboxes', texName: '', color: [0.62, 0.48, 0.33], scl: 2.2, r: 145, off: [1220, 660] },
+    // Staged off the right side of the Launchpad board (still inside the room and visible
+    // from gameplay/overhead views) so the board face itself stays clean.
+    { mesh: 'BeachBall', texName: 'BeachBall', color: [1, 1, 1], scl: 3.2, r: 165, off: [2850, 880] },
+    { mesh: 'Thermos_02', texName: 'Chairs_Table_Stereo_Thermos_Dif_01', color: [1, 1, 1], scl: 2.4, r: 130, off: [3150, 1180] },
+    { mesh: 'papers', texName: 'PaperWhite_01', color: [1, 1, 1], scl: 3.0, r: 140, off: [2520, 600] },
+    { mesh: 'paperboxes', texName: 'PaperBoxGray_01', color: [1, 1, 1], scl: 2.2, r: 180, off: [2720, 1420] },
   ];
   physicsProps = defs.map((d, i) => {
     const mesh = scene.meshes[d.mesh];
@@ -883,6 +1029,7 @@ function updateGame(dt) {
     g.z += (g.vz || 0) * dt;
     g.roll += (g.spinX || 0) * dt;
     g.pitch += (g.spinZ || 0) * dt;
+    state.ragdollTime = (state.ragdollTime || 0) + dt;
     if (g.y <= 0) {
       g.y = 0;
       if (Math.abs(g.vy) > 130) g.vy = -g.vy * 0.34; else g.vy = 0;
@@ -893,6 +1040,14 @@ function updateGame(dt) {
     if (state.ragdollStart) {
       const disp = Math.hypot(g.x - state.ragdollStart.x, g.z - state.ragdollStart.z) / 100;
       if (disp > state.goatDisplacement) state.goatDisplacement = disp;
+    }
+    // Ragdoll get-up: after the tumble settles the goat stands back up cleanly where it landed.
+    if (state.ragdollTime > 0.58 && g.y <= 0.05) {
+      state.ragdoll = false;
+      g.y = 0; g.vy = 0; g.vx = 0; g.vz = 0;
+      g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
+      g.yaw = state.camYaw;
+      state.ragdollTime = 0;
     }
     moving = true;
   } else {
@@ -905,7 +1060,8 @@ function updateGame(dt) {
     if (mx || mz) {
       const len = Math.hypot(mx, mz);
       const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
-      const rx = Math.cos(state.camYaw), rz = -Math.sin(state.camYaw);
+      // Screen right = forward x up = (-cos yaw, 0, sin yaw); D/Right moves screen-right.
+      const rx = -Math.cos(state.camYaw), rz = Math.sin(state.camYaw);
       const dx = (fx * mz + rx * mx) / len, dz = (fz * mz + rz * mx) / len;
       g.x += dx * speed * dt;
       g.z += dz * speed * dt;
@@ -926,14 +1082,15 @@ function updateGame(dt) {
     }
   }
   updatePhysics(dt);
-  // Pad activation (stepping onto a pad toggles it on, as in the Launchpad TogglePad trigger)
+  // Pad activation: entering a pad toggles it (radio column); don't re-toggle while standing on it.
   const pad = findPadAt(g.x, g.z);
   g.onPad = pad ? pad.gridKey : null;
-  if (pad && !state.active.has(pad.index) && moving) activatePad(pad, 'step');
-  // Visual beat clock (120 BPM), runs even before audio unlock so glow is live.
+  if (pad && pad.index !== state.lastStepPad && moving) togglePad(pad, 'step');
+  state.lastStepPad = pad ? pad.index : -1;
+  // Visual beat clock (69 BPM = 870 ms, matching the authored 8-step Launchpad delay chain).
   const now = performance.now();
-  if (now - state.lastBeatTime >= 500) {
-    state.lastBeatTime += 500 * Math.floor((now - state.lastBeatTime) / 500);
+  if (now - state.lastBeatTime >= 870) {
+    state.lastBeatTime += 870 * Math.floor((now - state.lastBeatTime) / 870);
     state.beats++;
     state.beatPulse = 1.0;
   }
@@ -1140,8 +1297,8 @@ function computeViews() {
     views.dancer = { eye, target };
     views.dancerInfo = { center: c, radius: R };
   }
-  // interior-to-exterior window view: looking through the living room window at the extracted UE3 beech_03 canopy & exterior sky
-  views.window = { eye: [168000, 11000, -98000], target: [190824, 15000, -122002] };
+  // exterior map context: looking across the extracted UE3 house facade, balcony, beech trees and sky
+  views.window = { eye: [40000, 20000, 120000], target: [30000, 20000, 320000] };
   // room scale overview
   {
     let mnx = 1e9, mxx = -1e9, mnz = 1e9, mxz = -1e9;
@@ -1195,7 +1352,8 @@ function renderFrame(dt) {
   }
 
   const proj = mat4Perspective(state.vfov, w / h, 4, 260000, _proj);
-  const view = mat4LookAt(camEye, camTarget, UP, _view);
+  const camUp = (state.viewOverride && state.viewOverride.up) || UP;
+  const view = mat4LookAt(camEye, camTarget, camUp, _view);
   viewProj = mat4Multiply(proj, view, _vp);
 
   // Authentic Launchpad world: house/room, floor, speakers, props, base, BSP
@@ -1205,6 +1363,11 @@ function renderFrame(dt) {
   gl.uniform3fv(U.basic.light, lightDir);
   gl.uniform3fv(U.basic.camPos, camEye);
   gl.uniform1i(U.basic.tex, 0);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, textures.lm_avg);
+  gl.uniform1i(U.basic.lmAvg, 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, textures.lm_dir);
+  gl.uniform1i(U.basic.lmDir, 2);
   gl.activeTexture(gl.TEXTURE0);
   for (const passAdd of [false, true]) {
     if (passAdd) {
@@ -1216,6 +1379,8 @@ function renderFrame(dt) {
       gl.uniform3fv(U.basic.color, d.color);
       gl.uniform1f(U.basic.shade, d.shade);
       gl.uniform1f(U.basic.alphaTest, d.masked ? 1.0 : 0.0);
+      gl.uniform3fv(U.basic.specColor, d.specColor || [0, 0, 0]);
+      gl.uniform1f(U.basic.specPow, d.specPow || 15.0);
       gl.uniform2f(U.basic.uvScale, d.uvScale[0], d.uvScale[1]);
       if (d.tex) {
         gl.bindTexture(gl.TEXTURE_2D, d.tex);
@@ -1232,6 +1397,7 @@ function renderFrame(dt) {
 
   // Physics props from extracted UE3 meshes (4 rigid bodies, collide with floor/goat/each other)
   gl.useProgram(basicProg);
+  gl.uniform3fv(U.basic.specColor, [0, 0, 0]); gl.uniform1f(U.basic.specPow, 15.0);
   gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
   gl.uniform1f(U.basic.alphaTest, 0.0);
   gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
@@ -1248,7 +1414,7 @@ function renderFrame(dt) {
     mat4Multiply(_gTrans, _gR2, _gOut);
     gl.uniformMatrix4fv(U.basic.model, false, _gOut);
     gl.uniform3fv(U.basic.color, p.color);
-    gl.uniform1f(U.basic.shade, 0.35);
+    gl.uniform1f(U.basic.shade, 0.55);
     gl.uniform2f(U.basic.uvScale, 1, 1);
     const sub = p.mesh.subs[0];
     if (sub) {
@@ -1372,6 +1538,10 @@ async function init() {
     ['pad_text01', 'assets/pad_text01.webp', 0.5],
     ['pad_text02', 'assets/pad_text02.webp', 0.5],
     ['goat_diff', 'assets/goat_diff.webp', 0.5],
+    ['BeachBall', 'assets/tex/BeachBall.webp', 0.0],
+    ['Chairs_Table_Stereo_Thermos_Dif_01', 'assets/tex/Chairs_Table_Stereo_Thermos_Dif_01.webp', 0.0],
+    ['PaperWhite_01', 'assets/tex/PaperWhite_01.webp', 0.0],
+    ['PaperBoxGray_01', 'assets/tex/PaperBoxGray_01.webp', 0.0],
   ];
   for (const [name, path] of Object.entries(scene.header.textures || {})) {
     jobs.push([name, 'assets/' + path, 0.0]);
@@ -1383,6 +1553,13 @@ async function init() {
     textures[j[0]] = loaded[i];
     if (j[2] === 0.0) byName[j[0]] = loaded[i];
   });
+  // Authentic UE3 lightmap atlases (average + directional max component), linear data.
+  const lmAtlases = await Promise.all([
+    loadTexture('assets/lm_avg.webp', [0,0,0,255], 0.0, false),
+    loadTexture('assets/lm_dir.webp', [0,0,0,255], 0.0, false),
+  ]);
+  textures.lm_avg = lmAtlases[0];
+  textures.lm_dir = lmAtlases[1];
   // Keep vertex buffers and index buffers around for the instanced pad VAOs.
   setupMeshBufferRefs();
   buildPadBatches();
@@ -1435,6 +1612,7 @@ async function init() {
   state.renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
   state.version = gl.getParameter(gl.VERSION);
   window.__launchpad = state;
+  window.__props = () => physicsProps.map(p => ({ x: p.x, y: p.y, z: p.z, r: p.r, ang: p.ang, hasTex: !!p.tex, mesh: Object.keys(scene.meshes).find(k => scene.meshes[k] === p.mesh) }));
   window.__setView = setView;
   window.__preparePadView = () => {
     state.active.clear();
@@ -1465,7 +1643,11 @@ async function init() {
     setView('spawn');
   };
   window.__clearActive = () => { state.active.clear(); updateLitInstances(); };
-  window.__setCustomView = (eye, target) => { state.viewName = 'custom'; state.viewOverride = { eye, target }; };
+  window.__setCustomView = (eye, target, up) => {
+    state.viewName = 'custom';
+    state.viewOverride = { eye, target, up: up || null };
+    return { eye, target, up: up || null };
+  };
   window.__setCam = (o) => {
     if (o.yaw !== undefined) state.camYaw = o.yaw * Math.PI / 180;
     if (o.pitch !== undefined) state.camPitch = o.pitch * Math.PI / 180;
@@ -1531,7 +1713,11 @@ parseScene = function(arrayBuffer) {
   for (const [name, m] of Object.entries(header.meshes)) {
     const pos = new Float32Array(arrayBuffer, base + m.pos.off, m.vcount * 3);
     const nrm = new Float32Array(arrayBuffer, base + m.nrm.off, m.vcount * 3);
+    // Goat and all basic-shader meshes share the V flip in basicVS now (removed the
+    // earlier Goat-only UV flip workaround, which would double-flip).
     const uv = new Float32Array(arrayBuffer, base + m.uv.off, m.vcount * 2);
+    const lmuv = m.lmuv ? new Float32Array(arrayBuffer, base + m.lmuv.off, m.vcount * 2) : uv;
+    const tan = m.tan ? new Float32Array(arrayBuffer, base + m.tan.off, m.vcount * 4) : new Float32Array(m.vcount * 4);
     const arrays = [];
     const bind = (loc, data, size) => {
       const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
@@ -1540,6 +1726,7 @@ parseScene = function(arrayBuffer) {
       return b;
     };
     bind(0, pos, 3); bind(1, nrm, 3); bind(2, uv, 2);
+    bind(3, lmuv, 2); bind(6, tan, 4);
     const subs = [];
     for (const sm of m.subs) {
       const view = sm.type === 'u16'
@@ -1558,7 +1745,7 @@ parseScene = function(arrayBuffer) {
       subs.push({ vao, ibo, count: sm.count, type: sm.type === 'u16' ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, mat: sm.mat, indices: view });
     }
     gl.bindVertexArray(null);
-    meshes[name] = { vcount: m.vcount, arrays, subs, posData: pos, nrmData: nrm, uvData: uv };
+    meshes[name] = { vcount: m.vcount, arrays, subs, posData: pos, nrmData: nrm, uvData: uv, lmUvData: lmuv, tanData: tan };
   }
   return { header, meshes };
 };

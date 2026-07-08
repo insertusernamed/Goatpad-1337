@@ -6,7 +6,8 @@
 <title>GOATPAD 1337 Launchpad</title>
 <style>
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #10151c; }
-  #gl { display: block; width: 100vw; height: 100vh; background: #10151c; }
+  #gl { display: block; width: 100vw; height: 100vh; background: #10151c; cursor: grab; touch-action: none; }
+  #gl:active { cursor: grabbing; }
   #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
     color: #cfe8ff; font: 16px system-ui, sans-serif; background: #10151c; z-index: 10; }
   #loading[hidden] { display: none; }
