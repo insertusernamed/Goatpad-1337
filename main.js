@@ -295,10 +295,47 @@ void main() {
   outColor = vec4(pow(clamp(t * ndl * 1.15, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
 }`;
 
+// Authentic playable goat: GPU-skinned UE3 goat rig (34 bones, Idle/Run/Sprint).
+const goatVS = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec2 aUv;
+layout(location=3) in vec4 aSkinIdx;
+layout(location=4) in vec4 aSkinW;
+uniform mat4 uVP;
+uniform mat4 uModel;
+uniform mat4 uBones[34];
+out vec2 vUv;
+out vec3 vNorm;
+void main() {
+  mat4 S = uBones[int(aSkinIdx.x + 0.5)] * aSkinW.x
+         + uBones[int(aSkinIdx.y + 0.5)] * aSkinW.y
+         + uBones[int(aSkinIdx.z + 0.5)] * aSkinW.z
+         + uBones[int(aSkinIdx.w + 0.5)] * aSkinW.w;
+  vec4 lp = S * vec4(aPos, 1.0);
+  vec4 wp = uModel * lp;
+  vNorm = mat3(uModel) * mat3(S) * aNorm;
+  vUv = vec2(aUv.x, 1.0 - aUv.y);
+  gl_Position = uVP * wp;
+}`;
+const goatFS = `#version 300 es
+precision mediump float;
+in vec2 vUv;
+in vec3 vNorm;
+uniform sampler2D uTex;
+uniform vec3 uColor;
+out vec4 outColor;
+void main() {
+  vec3 t = pow(max(texture(uTex, vUv).rgb, vec3(0.0)), vec3(2.2));
+  vec3 lin = t * uColor;
+  outColor = vec4(pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+}`;
+
 const basicProg = makeProgram(basicVS, basicFS, 'basic');
 const padProg = makeProgram(padVS, padFS, 'pad');
 const _dqp = new URLSearchParams(location.search).get('dq') || '';
 const dancerProg = makeProgram(_dqp.includes('noskin') ? dancerVS.replace('vec4 lp = S * vec4(aPos, 1.0);', 'vec4 lp = vec4(aPos, 1.0);') : dancerVS, dancerFS, 'dancer');
+const goatProg = makeProgram(goatVS, goatFS, 'goat');
 const U = {
   basic: {
     vp: gl.getUniformLocation(basicProg, 'uVP'), model: gl.getUniformLocation(basicProg, 'uModel'),
@@ -318,6 +355,11 @@ const U = {
     vp: gl.getUniformLocation(dancerProg, 'uVP'), model: gl.getUniformLocation(dancerProg, 'uModel'),
     bones: gl.getUniformLocation(dancerProg, 'uBones[0]'), tex: gl.getUniformLocation(dancerProg, 'uTex'),
     light: gl.getUniformLocation(dancerProg, 'uLightDir'),
+  },
+  goat: {
+    vp: gl.getUniformLocation(goatProg, 'uVP'), model: gl.getUniformLocation(goatProg, 'uModel'),
+    bones: gl.getUniformLocation(goatProg, 'uBones[0]'), tex: gl.getUniformLocation(goatProg, 'uTex'),
+    color: gl.getUniformLocation(goatProg, 'uColor'),
   },
 };
 
@@ -359,20 +401,25 @@ function parseScene(arrayBuffer) {
   const meshes = {};
   for (const [name, m] of Object.entries(header.meshes)) {
     const pos = new Float32Array(arrayBuffer, base + m.pos.off, m.vcount * 3);
-    const nrm = new Float32Array(arrayBuffer, base + m.nrm.off, m.vcount * 3);
+    const nrmQ = m.nrm.fmt === 'i8n';
+    const nrm = nrmQ ? new Int8Array(arrayBuffer, base + m.nrm.off, m.vcount * 3)
+                     : new Float32Array(arrayBuffer, base + m.nrm.off, m.vcount * 3);
     const uv = new Float32Array(arrayBuffer, base + m.uv.off, m.vcount * 2);
     const lmuv = m.lmuv ? new Float32Array(arrayBuffer, base + m.lmuv.off, m.vcount * 2) : uv;
-    const tan = m.tan ? new Float32Array(arrayBuffer, base + m.tan.off, m.vcount * 4) : new Float32Array(m.vcount * 4);
+    const tanQ = m.tan && m.tan.fmt === 'i8n';
+    const tan = m.tan ? (tanQ ? new Int8Array(arrayBuffer, base + m.tan.off, m.vcount * 4)
+                               : new Float32Array(arrayBuffer, base + m.tan.off, m.vcount * 4))
+                       : new Float32Array(m.vcount * 4);
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
-    const bind = (loc, data, size) => {
+    const bind = (loc, data, size, type = gl.FLOAT, norm = false) => {
       const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+      gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, type, norm, 0, 0);
       return b;
     };
-    bind(0, pos, 3); bind(1, nrm, 3); bind(2, uv, 2);
-    bind(3, lmuv, 2); bind(6, tan, 4);
+    bind(0, pos, 3); bind(1, nrm, 3, nrmQ ? gl.BYTE : gl.FLOAT, nrmQ); bind(2, uv, 2);
+    bind(3, lmuv, 2); bind(6, tan, 4, tanQ ? gl.BYTE : gl.FLOAT, tanQ);
     const subs = [];
     for (const sm of m.subs) {
       const view = sm.type === 'u16'
@@ -402,7 +449,7 @@ const state = {
   beats: 0,
   beatPulse: 0,
   lastBeatTime: performance.now(),
-  goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, yaw: 0, onPad: null },
+  goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, yaw: 0, onPad: null, clip: 'Idle', speed: 0 },
   camYaw: 28.30078125 * Math.PI / 180,
   camPitch: -15.0 * Math.PI / 180,
   camDist: 860,
@@ -434,6 +481,7 @@ let goatModel = null;
 let staticDraws = [];
 let audioFetcherStarted = false;
 let dancer = null;
+let goatRig = null;
 let physicsProps = [];
 let padAtlasTex = null;
 
@@ -498,10 +546,10 @@ function setupMeshesInstancing() {
   const makeInstancedVAO = (mesh, instBuf) => {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
-    for (const [loc, buf, size] of mesh.arrays) {
+    for (const [loc, buf, size, type, norm] of mesh.arrays) {
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribPointer(loc, size, type || gl.FLOAT, !!norm, 0, 0);
     }
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.subs[0].ibo);
     gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
@@ -611,6 +659,8 @@ function buildStaticDraws(scene) {
       let b = buckets.get(key);
       if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, shade, specColor, specPow, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], idx: [], vbase: 0 }; buckets.set(key, b); }
       const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData, lmuv = mesh.lmUvData || uv, tans = mesh.tanData;
+      const nScale = nrm instanceof Int8Array ? 1 / 127 : 1;
+      const tScale = tans instanceof Int8Array ? 1 / 127 : 1;
       const vc = mesh.vcount;
       const base = b.vbase;
       const AW = atlas ? atlas.w : 1, AH = atlas ? atlas.h : 1;
@@ -622,12 +672,12 @@ function buildStaticDraws(scene) {
         b.pos.push(M[0]*x + M[4]*y + M[8]*z + M[12],
                    M[1]*x + M[5]*y + M[9]*z + M[13],
                    M[2]*x + M[6]*y + M[10]*z + M[14]);
-        const nx = nrm[i*3], ny = nrm[i*3+1], nz = nrm[i*3+2];
+        const nx = nrm[i*3] * nScale, ny = nrm[i*3+1] * nScale, nz = nrm[i*3+2] * nScale;
         b.nrm.push(M[0]*nx + M[4]*ny + M[8]*nz,
                    M[1]*nx + M[5]*ny + M[9]*nz,
                    M[2]*nx + M[6]*ny + M[10]*nz);
         b.uv.push(uv[i*2], uv[i*2+1]);
-        const tx = tans[i*4], ty = tans[i*4+1], tz = tans[i*4+2], tw = tans[i*4+3] * mDetSign;
+        const tx = tans[i*4] * tScale, ty = tans[i*4+1] * tScale, tz = tans[i*4+2] * tScale, tw = tans[i*4+3] * tScale * mDetSign;
         b.tan.push(M[0]*tx + M[4]*ty + M[8]*tz,
                    M[1]*tx + M[5]*ty + M[9]*tz,
                    M[2]*tx + M[6]*ty + M[10]*tz, tw);
@@ -1022,6 +1072,7 @@ function updateGame(dt) {
   const g = state.goat;
   let mx = 0, mz = 0;
   let moving = false;
+  let moveSpeed = 0;
   if (state.ragdoll) {
     g.vy -= 1750 * dt;
     g.y += g.vy * dt;
@@ -1069,6 +1120,7 @@ function updateGame(dt) {
       g.x = Math.max(9100, Math.min(16400, g.x));
       g.z = Math.max(14150, Math.min(19750, g.z));
       moving = true;
+      moveSpeed = speed;
       state.lastInputAt = performance.now();
     }
     if ((state.keyDown.has('Space')) && g.y <= 0.01 && g.vy <= 0) {
@@ -1080,6 +1132,11 @@ function updateGame(dt) {
       g.y += g.vy * dt;
       if (g.y <= 0) { g.y = 0; g.vy = 0; }
     }
+  }
+  g.speed = moveSpeed;
+  // Authored goat locomotion state (goat.js): Idle <=10, Run below 554, Sprint >=554.
+  if (!state.ragdoll) {
+    g.clip = moveSpeed > 10 ? (moveSpeed >= 554 ? 'Sprint' : 'Run') : 'Idle';
   }
   updatePhysics(dt);
   // Pad activation: entering a pad toggles it (radio column); don't re-toggle while standing on it.
@@ -1136,10 +1193,11 @@ function buildDancer(data) {
   if (!mesh) return;
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
-  for (const [loc, buf, size] of mesh.arrays) {
+  for (const [loc, buf, size, type, norm] of mesh.arrays) {
+    if (loc > 2) continue;
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribPointer(loc, size, type || gl.FLOAT, !!norm, 0, 0);
   }
   const mkBuf = (loc, arr, size) => {
     const b = gl.createBuffer();
@@ -1267,6 +1325,150 @@ function buildDancer(data) {
     },
   };
 }
+// ---------- playable goat skeletal rig (authentic UE3 goat.json, GPU skinning) ----------
+function buildGoatRig(data) {
+  const mesh = scene.meshes['Goat'];
+  if (!mesh) return;
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  for (const [loc, buf, size, type, norm] of mesh.arrays) {
+    if (loc > 2) continue;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, type || gl.FLOAT, !!norm, 0, 0);
+  }
+  const mkBuf = (loc, arr, size) => {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  };
+  mkBuf(3, new Float32Array(data.skinIndices), 4);
+  const sw = new Float32Array(data.skinWeights.length);
+  for (let i = 0; i < sw.length; i++) sw[i] = data.skinWeights[i] / 255;
+  mkBuf(4, sw, 4);
+  const sub = mesh.subs[0];
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sub.ibo);
+  gl.bindVertexArray(null);
+
+  const bones = data.bones;
+  const n = bones.length;
+  const restLocal = bones.map(b => mat4FromTQ(b.position[0], b.position[1], b.position[2], b.quaternion));
+  const worlds = new Array(n);
+  function computeBoneWorld(locals) {
+    for (let i = 0; i < n; i++) {
+      const p = bones[i].parent;
+      worlds[i] = (i === 0 || p < 0 || p >= i) ? locals[i] : mat4Multiply(worlds[p], locals[i]);
+    }
+  }
+  computeBoneWorld(restLocal);
+  const invRest = worlds.map(m => mat4InvOrtho(m));
+  const localMats = bones.map(() => new Float32Array(16));
+  const tmpM = new Float32Array(16);
+  const skinned = new Float32Array(n * 16);
+  const prevSkinned = new Float32Array(n * 16);
+  for (let i = 0; i < n; i++) {
+    skinned[i * 16] = skinned[i * 16 + 5] = skinned[i * 16 + 10] = skinned[i * 16 + 15] = 1;
+  }
+  prevSkinned.set(skinned);
+
+  const clips = {};
+  for (const a of data.animations || []) {
+    const tracks = new Array(n).fill(null);
+    for (const tr of a.tracks) if (tr.bone >= 0 && tr.bone < n) tracks[tr.bone] = tr;
+    clips[a.name] = { duration: a.duration || 1, tracks };
+  }
+  const q0 = new Float32Array(4), q1 = new Float32Array(4), qOut = new Float32Array(4);
+  const posOut = new Float32Array(3);
+  function samplePos(times, vals, stride, t, out) {
+    const len = times.length;
+    if (len <= 1 || t <= times[0]) { for (let k = 0; k < stride; k++) out[k] = vals[k]; return; }
+    if (t >= times[len - 1]) { const off = (len - 1) * stride; for (let k = 0; k < stride; k++) out[k] = vals[off + k]; return; }
+    let i = 0; while (i + 1 < len && times[i + 1] < t) i++;
+    const u = (t - times[i]) / Math.max(1e-8, times[i + 1] - times[i]);
+    for (let k = 0; k < stride; k++) out[k] = vals[i * stride + k] * (1 - u) + vals[(i + 1) * stride + k] * u;
+  }
+  function slerp(a, b, u, out) {
+    let ax = a[0], ay = a[1], az = a[2], aw = a[3];
+    let bx = b[0], by = b[1], bz = b[2], bw = b[3];
+    let dot = ax * bx + ay * by + az * bz + aw * bw;
+    if (dot < 0) { bx = -bx; by = -by; bz = -bz; bw = -bw; dot = -dot; }
+    if (dot > 0.9995) {
+      out[0] = ax + (bx - ax) * u; out[1] = ay + (by - ay) * u;
+      out[2] = az + (bz - az) * u; out[3] = aw + (bw - aw) * u;
+      const l = Math.hypot(out[0], out[1], out[2], out[3]) || 1;
+      out[0] /= l; out[1] /= l; out[2] /= l; out[3] /= l;
+      return out;
+    }
+    const th = Math.acos(Math.min(1, dot)), s = Math.sin(th);
+    const wa = Math.sin((1 - u) * th) / s, wb = Math.sin(u * th) / s;
+    out[0] = ax * wa + bx * wb; out[1] = ay * wa + by * wb;
+    out[2] = az * wa + bz * wb; out[3] = aw * wa + bw * wb;
+    return out;
+  }
+  function evaluate(clipName, t) {
+    const c = clips[clipName];
+    if (!c) return;
+    const dur = c.duration;
+    const tt = ((t % dur) + dur) % dur;
+    for (let i = 0; i < n; i++) {
+      const b = bones[i], tr = c.tracks[i];
+      let px = b.position[0], py = b.position[1], pz = b.position[2];
+      let qx = b.quaternion[0], qy = b.quaternion[1], qz = b.quaternion[2], qw = b.quaternion[3];
+      let q = b.quaternion;
+      if (tr) {
+        if (tr.positionTimes && tr.positionTimes.length > 1) {
+          samplePos(tr.positionTimes, tr.positions, 3, tt, posOut);
+          px = posOut[0]; py = posOut[1]; pz = posOut[2];
+        } else if (tr.positions && tr.positions.length >= 3) {
+          px = tr.positions[0]; py = tr.positions[1]; pz = tr.positions[2];
+        }
+        if (tr.quaternionTimes && tr.quaternionTimes.length > 1) {
+          const times = tr.quaternionTimes, vals = tr.quaternions, len = times.length;
+          let idx = 0; while (idx + 2 < len && times[idx + 1] < tt) idx++;
+          const ni = Math.min(len - 1, idx + 1);
+          const u = (tt - times[idx]) / Math.max(1e-8, times[ni] - times[idx]);
+          q0[0] = vals[idx * 4]; q0[1] = vals[idx * 4 + 1]; q0[2] = vals[idx * 4 + 2]; q0[3] = vals[idx * 4 + 3];
+          q1[0] = vals[ni * 4]; q1[1] = vals[ni * 4 + 1]; q1[2] = vals[ni * 4 + 2]; q1[3] = vals[ni * 4 + 3];
+          slerp(q0, q1, u, qOut);
+          q = qOut;
+        } else if (tr.quaternions && tr.quaternions.length >= 4) {
+          q = tr.quaternions;
+        }
+      }
+      mat4FromTQ(px, py, pz, q, localMats[i]);
+    }
+    computeBoneWorld(localMats);
+    for (let i = 0; i < n; i++) {
+      mat4Multiply(worlds[i], invRest[i], tmpM);
+      skinned.set(tmpM, i * 16);
+    }
+  }
+  let activeClip = null, clipTime = 0, fade = 1;
+  goatRig = {
+    vao, count: sub.count, type: sub.type, bones: n, skinned, clips,
+    get clip() { return activeClip; },
+    get time() { return clipTime; },
+    update(dt, clipName) {
+      if (!clipName || !clips[clipName]) return;
+      if (clipName !== activeClip) {
+        prevSkinned.set(skinned);
+        activeClip = clipName;
+        clipTime = 0;
+        fade = 0;
+      }
+      clipTime += dt;
+      evaluate(activeClip, clipTime);
+      if (fade < 1) {
+        fade = Math.min(1, fade + dt / 0.12);
+        const w = fade * fade * (3 - 2 * fade);
+        for (let i = 0; i < skinned.length; i++) skinned[i] = skinned[i] * w + prevSkinned[i] * (1 - w);
+      }
+    },
+  };
+}
+
 function eyeFor(yaw, pitch, dist, target) {
   const cp = Math.cos(pitch), sp = Math.sin(pitch);
   const fx = Math.sin(yaw) * cp, fy = sp, fz = Math.cos(yaw) * cp;
@@ -1462,16 +1664,8 @@ function renderFrame(dt) {
     }
   }
 
-  // Authentic goat mesh
-  if (goatModel) {
-    gl.useProgram(basicProg);
-    gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
-    gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
-    gl.uniform3fv(U.basic.light, lightDir);
-    gl.uniform1f(U.basic.alphaTest, 0.0);
-    gl.uniform1i(U.basic.tex, 0);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindVertexArray(goatModel.subs[0].vao);
+  // Authentic goat mesh: GPU-skinned UE3 rig with Idle/Run/Sprint gait (fallback: static mesh)
+  if (goatRig || goatModel) {
     mat4Translate(g.x, groundY + g.y + 48.5, g.z, _gTrans);
     mat4RotateY(g.yaw + Math.PI, _gRot);
     if (state.ragdoll) {
@@ -1483,13 +1677,33 @@ function renderFrame(dt) {
     mat4Scale(1.05, 1.05, 1.05, _gScale);
     mat4Multiply(_gRot, _gScale, _gModel);
     mat4Multiply(_gTrans, _gModel, _gOut);
-    gl.uniformMatrix4fv(U.basic.model, false, _gOut);
-    gl.uniform3fv(U.basic.color, GOAT_COLOR);
-    gl.uniform1f(U.basic.shade, 0.0);
-    gl.uniform2f(U.basic.uvScale, 1, 1);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, textures.goat_diff);
-    gl.uniform1f(U.basic.useTex, 1.0);
-    gl.drawElements(gl.TRIANGLES, goatModel.subs[0].count, goatModel.subs[0].type, 0);
+    if (goatRig) {
+      goatRig.update(dt, state.ragdoll ? null : (g.clip || 'Idle'));
+      gl.useProgram(goatProg);
+      gl.uniformMatrix4fv(U.goat.vp, false, viewProj);
+      gl.uniformMatrix4fv(U.goat.model, false, _gOut);
+      gl.uniformMatrix4fv(U.goat.bones, false, goatRig.skinned);
+      gl.uniform3fv(U.goat.color, GOAT_COLOR);
+      gl.uniform1i(U.goat.tex, 0);
+      gl.bindVertexArray(goatRig.vao);
+      gl.drawElements(gl.TRIANGLES, goatRig.count, goatRig.type, 0);
+    } else {
+      gl.useProgram(basicProg);
+      gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
+      gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
+      gl.uniform3fv(U.basic.light, lightDir);
+      gl.uniform1f(U.basic.alphaTest, 0.0);
+      gl.uniform1i(U.basic.tex, 0);
+      gl.bindVertexArray(goatModel.subs[0].vao);
+      gl.uniformMatrix4fv(U.basic.model, false, _gOut);
+      gl.uniform3fv(U.basic.color, GOAT_COLOR);
+      gl.uniform1f(U.basic.shade, 0.0);
+      gl.uniform2f(U.basic.uvScale, 1, 1);
+      gl.uniform1f(U.basic.useTex, 1.0);
+      gl.drawElements(gl.TRIANGLES, goatModel.subs[0].count, goatModel.subs[0].type, 0);
+    }
   }
 
   // 64 authentic pad keycaps, instanced (base + lit overlays) using authentic pad base/text textures
@@ -1526,9 +1740,10 @@ function animate(now) {
 }
 
 async function init() {
-  const [ab, dancerData] = await Promise.all([
+  const [ab, dancerData, goatRigData] = await Promise.all([
     fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
     fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
+    fetch('assets/goat_rig.json').then(r => { if (!r.ok) throw new Error('goat_rig.json ' + r.status); return r.json(); }),
   ]);
   scene = parseScene(ab);
   // Load every material texture referenced by the authentic world in parallel,
@@ -1568,6 +1783,7 @@ async function init() {
   goatModel = scene.meshes['Goat'];
   padAtlasTex = textures.pad_atlas;
   buildDancer(dancerData);
+  buildGoatRig(goatRigData);
   const catCounts = {};
   for (const p of padList) catCounts[p.cat] = (catCounts[p.cat] || 0) + 1;
   state.padCount = padList.length;
@@ -1636,6 +1852,7 @@ async function init() {
     state.camDist = 495;
     state.camTargetYOff = 45;
     state.goat.yaw = state.camYaw;
+    state.goat.clip = 'Idle'; state.goat.speed = 0;
     state.active.clear();
     const sp = padGridKey.get('2,6');
     if (sp) state.active.add(sp.index);
@@ -1680,6 +1897,19 @@ async function init() {
     physicsBodies: state.physicsBodies,
     ragdollTested: state.ragdollTested,
     goatDisplacement: state.goatDisplacement,
+    goatBones: goatRig ? goatRig.bones : 0,
+    goatClips: goatRig ? Object.keys(goatRig.clips) : [],
+    goatClip: state.goat.clip,
+    goatSpeed: state.goat.speed,
+  });
+  window.__goatRigInfo = () => ({
+    bones: goatRig ? goatRig.bones : 0,
+    clips: goatRig ? Object.keys(goatRig.clips) : [],
+    active: goatRig ? goatRig.clip : null,
+    time: goatRig ? goatRig.time : 0,
+    stateClip: state.goat.clip,
+    speed: state.goat.speed,
+    skinned: goatRig ? Array.from(goatRig.skinned) : [],
   });
 
   window.__debugGL = () => ({ bonesLoc0: gl.getUniformLocation(dancerProg,'uBones[0]'), bonesLocBase: gl.getUniformLocation(dancerProg,'uBones'), bonesLoc42: gl.getUniformLocation(dancerProg,'uBones[42]'), storedNull: U.dancer.bones===null, err: gl.getError(), dancerTex: !!(dancer && dancer.tex), vao: !!(dancer && dancer.vao), count: dancer && dancer.count });
@@ -1712,21 +1942,26 @@ parseScene = function(arrayBuffer) {
   const meshes = {};
   for (const [name, m] of Object.entries(header.meshes)) {
     const pos = new Float32Array(arrayBuffer, base + m.pos.off, m.vcount * 3);
-    const nrm = new Float32Array(arrayBuffer, base + m.nrm.off, m.vcount * 3);
+    const nrmQ = m.nrm.fmt === 'i8n';
+    const nrm = nrmQ ? new Int8Array(arrayBuffer, base + m.nrm.off, m.vcount * 3)
+                     : new Float32Array(arrayBuffer, base + m.nrm.off, m.vcount * 3);
     // Goat and all basic-shader meshes share the V flip in basicVS now (removed the
     // earlier Goat-only UV flip workaround, which would double-flip).
     const uv = new Float32Array(arrayBuffer, base + m.uv.off, m.vcount * 2);
     const lmuv = m.lmuv ? new Float32Array(arrayBuffer, base + m.lmuv.off, m.vcount * 2) : uv;
-    const tan = m.tan ? new Float32Array(arrayBuffer, base + m.tan.off, m.vcount * 4) : new Float32Array(m.vcount * 4);
+    const tanQ = m.tan && m.tan.fmt === 'i8n';
+    const tan = m.tan ? (tanQ ? new Int8Array(arrayBuffer, base + m.tan.off, m.vcount * 4)
+                               : new Float32Array(arrayBuffer, base + m.tan.off, m.vcount * 4))
+                       : new Float32Array(m.vcount * 4);
     const arrays = [];
-    const bind = (loc, data, size) => {
+    const bind = (loc, data, size, type = gl.FLOAT, norm = false) => {
       const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      arrays.push([loc, b, size]);
+      arrays.push([loc, b, size, type, norm]);
       return b;
     };
-    bind(0, pos, 3); bind(1, nrm, 3); bind(2, uv, 2);
-    bind(3, lmuv, 2); bind(6, tan, 4);
+    bind(0, pos, 3); bind(1, nrm, 3, nrmQ ? gl.BYTE : gl.FLOAT, nrmQ); bind(2, uv, 2);
+    bind(3, lmuv, 2); bind(6, tan, 4, tanQ ? gl.BYTE : gl.FLOAT, tanQ);
     const subs = [];
     for (const sm of m.subs) {
       const view = sm.type === 'u16'
@@ -1737,10 +1972,10 @@ parseScene = function(arrayBuffer) {
       gl.bindVertexArray(vao);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, view, gl.STATIC_DRAW);
-      for (const [loc, b, size] of arrays) {
+      for (const [loc, b, size, type, norm] of arrays) {
         gl.bindBuffer(gl.ARRAY_BUFFER, b);
         gl.enableVertexAttribArray(loc);
-        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+        gl.vertexAttribPointer(loc, size, type, norm, 0, 0);
       }
       subs.push({ vao, ibo, count: sm.count, type: sm.type === 'u16' ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, mat: sm.mat, indices: view });
     }
