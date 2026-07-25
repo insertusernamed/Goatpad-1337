@@ -444,15 +444,29 @@ const state = {
   readyAt: 0,
   inputEvents: [],
   keyDown: new Set(),
+  touch: { forward: 0, right: 0, magnitude: 0, active: false },
+  headbuttUntil: 0,
+  jumpQueued: false,
   padActivations: 0,
   active: new Set(),
   beats: 0,
   beatPulse: 0,
   lastBeatTime: performance.now(),
-  goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, yaw: 0, onPad: null, clip: 'Idle', speed: 0 },
+  transportStart: performance.now(),
+  transportStepIdx: -1,
+  thermosStep: 0,
+  thermosCycle: 0,
+  transportLog: [],
+  ledOverlayDraws: [],
+  goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, vx: 0, vz: 0, grounded: true, yaw: 0, onPad: null, clip: 'Idle', speed: 0 },
+  landRemain: 0,
+  airStart: null,
+  lastLanding: null,
+  jumpEvents: [],
+  fallTransitions: [],
   camYaw: 28.30078125 * Math.PI / 180,
-  camPitch: -15.0 * Math.PI / 180,
-  camDist: 860,
+  camPitch: -15.875 * Math.PI / 180,
+  camDist: 495,
   audio: { ctx: null, master: null, buffers: new Map(), loading: new Set(), voices: 0, scheduled: 0, unlocked: false },
   renderer: '',
   audioRms: {},
@@ -463,7 +477,7 @@ const state = {
   ragdollStart: null,
   viewName: 'spawn',
   viewOverride: null,
-  camTargetYOff: 75,
+  camTargetYOff: 45,
   dancerScreenBBox: [0, 0, 0, 0],
   triggerPads: [],
   closeupPad: -1,
@@ -479,6 +493,7 @@ let litPadInstances = null;
 let litPadVAOs = null;
 let goatModel = null;
 let staticDraws = [];
+let ledOverlayDraws = [];
 let audioFetcherStarted = false;
 let dancer = null;
 let goatRig = null;
@@ -619,6 +634,8 @@ function updateLitInstances() {
 // into world space) so the HD 530 draws the whole room in ~43 calls instead of 249.
 function buildStaticDraws(scene) {
   staticDraws = [];
+  ledOverlayDraws = [];
+  const LED_Z = [19214.7, 18578.8, 17931.0, 17292.6, 16654.2, 16015.9, 15372.8, 14729.7];
   const texByName = textures.byName || {};
   const buckets = new Map();
   for (const a of scene.header.actors) {
@@ -635,12 +652,22 @@ function buildStaticDraws(scene) {
       // The left speaker cabinet reads as lit grey in the authentic reference (UE lightmaps);
       // the extracted material colour was the unlit 0.1 base.
       if (a.mesh === 'Speakers_01') color = [color[0] * 1.0, color[1] * 1.0, color[2] * 1.0];
-      // The 8 header LEDs along the GoatPad top edge are Thermos_02 actors in the
-      // cooked map; the real game lights 3 of them bright green and the rest dim green.
+      // The 8 header indicators along the GoatPad edge are Thermos_02 actors in the
+      // cooked map: 7 Bass base actors (baked lightmap) plus 8 BassLit overlay actors
+      // (no lightmap, revealed in sequence by the 0.87 s SeqAct_Delay chain: overlay
+      // order descending world z = gridV columns 0..7).
+      let ledOverlayCol = -1;
       if (a.mesh === 'Thermos_02' && Math.abs(M[12] - 10452.5) < 30) {
         const lz = M[14];
-        const activeLed = Math.abs(lz - 14730) < 20 || Math.abs(lz - 18579) < 20 || Math.abs(lz - 19215) < 20;
-        color = activeLed ? [12.8, 24.9, 4.1] : [1.12, 2.6, 0.68];
+        const overlay = !(a.lm || a.subLm);
+        color = overlay ? [12.8, 24.9, 4.1] : [1.12, 2.6, 0.68];
+        if (overlay) {
+          let best = 1e9;
+          for (let ci = 0; ci < LED_Z.length; ci++) {
+            const d = Math.abs(lz - LED_Z[ci]);
+            if (d < best) { best = d; ledOverlayCol = ci; }
+          }
+        }
       }
       // GoatPad_Base rim/side walls (material 5) are lit warm-silver plastic around the
       // board edge in the real game; the extracted material slot stores only a black base colour.
@@ -655,9 +682,9 @@ function buildStaticDraws(scene) {
       const atlas = scene.header.lmAtlas;
       const cell = subLm && atlas ? atlas.cells[subLm.avg] : null;
       const useLm = !!(cell && shade > 0.5 && !additive);
-      const key = (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + specColor.join(',') + '|' + specPow;
+      const key = (ledOverlayCol >= 0 ? 'ledov' + ledOverlayCol + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + specColor.join(',') + '|' + specPow;
       let b = buckets.get(key);
-      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, shade, specColor, specPow, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], idx: [], vbase: 0 }; buckets.set(key, b); }
+      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, shade, specColor, specPow, ledOverlayCol, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], idx: [], vbase: 0 }; buckets.set(key, b); }
       const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData, lmuv = mesh.lmUvData || uv, tans = mesh.tanData;
       const nScale = nrm instanceof Int8Array ? 1 / 127 : 1;
       const tScale = tans instanceof Int8Array ? 1 / 127 : 1;
@@ -711,14 +738,17 @@ function buildStaticDraws(scene) {
     const ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(b.idx), gl.STATIC_DRAW);
     gl.bindVertexArray(null);
-    staticDraws.push({
+    const draw = {
       vao, count: b.idx.length, type: gl.UNSIGNED_INT,
       color: b.color, tex: b.tex, uvScale: b.uvScale, additive: b.additive, masked: b.masked, shade: b.shade,
       specColor: b.specColor, specPow: b.specPow,
-    });
+    };
+    if (b.ledOverlayCol >= 0) ledOverlayDraws.push({ col: b.ledOverlayCol, draw });
+    else staticDraws.push(draw);
   }
   // opaque/masked first, additive last
   staticDraws.sort((a, b) => (a.additive ? 1 : 0) - (b.additive ? 1 : 0));
+  state.ledOverlayDraws = ledOverlayDraws;
 }
 
 // ---------- audio ----------
@@ -751,12 +781,17 @@ function ensureAudio() {
   state.audio.master = master;
   state.audio.padGain = padGain;
   state.audio.unlocked = true;
-  state.audio.nextBeatTime = ctx.currentTime + 0.05;
-  state.audio.step = 0;
-  state.audio.interval = 0;
-  state.audio.beatQueue = [];
+  state.audio.colEnd = new Array(8).fill(0);
+  state.audio.colSource = new Array(8).fill(null);
+  state.audio.columnLog = [];
+  state.audio.selectionLog = [];
+  state.audio.columnScheduled = 0;
+  state.audio.columnSkipped = 0;
+  state.audio.cycle = 0;
+  // Column steps are scheduled against the same wall clock that drives the visual
+  // thermos indicators (state.transportStart + k * 0.8700000047683716 s).
+  state.audio.nextStepIdx = undefined;
   state.audio.timer = setInterval(() => schedulerTick(), 80);
-  state.audio.initialSelectionPending = true;
   ctx.resume().catch(() => {});
   // Kick the authentic sample bank lazily after the user gesture / first playable frame.
   startAudioPrefetch();
@@ -800,6 +835,7 @@ function playBufferAt(buffer, time, gainScale = 0.7) {
   src.start(time);
   state.audio.voices++;
   state.audio.scheduled++;
+  return src;
 }
 function playSynthAt(p, time) {
   const ctx = state.audio.ctx;
@@ -815,6 +851,14 @@ function playSynthAt(p, time) {
   osc.start(time); osc.stop(time + 0.25);
   state.audio.voices++;
   state.audio.scheduled++;
+  return osc;
+}
+function stopColumnVoice(col) {
+  const a = state.audio;
+  if (!a || !a.colSource) return;
+  const s = a.colSource[col];
+  if (s) { try { s.stop(); } catch {} a.colSource[col] = null; }
+  if (a.colEnd) a.colEnd[col] = 0;
 }
 function sampleAudioRmsOnce() {
   const a = state.audio;
@@ -825,12 +869,19 @@ function sampleAudioRmsOnce() {
   for (let i = 0; i < b.length; i++) sum += b[i] * b[i];
   return Math.sqrt(sum / b.length);
 }
-function triggerPadSoundNow(p) {
+// Base-game Kismet: a pad press only selects the radio-column row and fires the
+// column's Stop node (silencing the old cue). The new cue is NOT played on press;
+// it resolves to the CxLoop slot and plays when that column's thermos transport
+// step arrives in schedulerTick().
+function stageColumnSelection(p, source) {
   const a = state.audio;
-  if (!a.ctx || a.ctx.state !== 'running') return;
-  const buf = a.buffers.get(p.audioKey);
-  const t = a.ctx.currentTime + 0.005;
-  if (buf) playBufferAt(buf, t, 0.85); else playSynthAt(p, t);
+  stopColumnVoice(p.gv);
+  if (!a.selectionLog) a.selectionLog = [];
+  a.selectionLog.push({
+    t: a.ctx ? +a.ctx.currentTime.toFixed(3) : +(performance.now() / 1000).toFixed(3),
+    col: p.gv, key: p.audioKey, source: source || '', action: 'stage-stop-old',
+  });
+  if (a.selectionLog.length > 128) a.selectionLog.shift();
 }
 // Authored Goatpad shortAudio set (from the 1337 soundboard / launchpad.js transport):
 // plays on every other 8-beat cycle; all selected pads play on the alternating cycle.
@@ -851,8 +902,7 @@ function activatePad(p, source) {
     state.padActivations++;
     state.inputEvents.push({ type: 'pad-activate', gu: p.gu, gv: p.gv, key: p.audioKey, source, t: performance.now() });
     loadPadBuffer(p);
-    triggerPadSoundNow(p);
-    if (state.audio.ctx) state.audio.initialSelectionPending = state.audio.ctx.state !== 'running';
+    stageColumnSelection(p, source);
   }
   updateLitInstances();
   return { active: true, gu: p.gu, gv: p.gv, audioKey: p.audioKey };
@@ -860,6 +910,7 @@ function activatePad(p, source) {
 function deactivatePad(p, source) {
   if (!p || !state.active.has(p.index)) return { active: false };
   state.active.delete(p.index);
+  stopColumnVoice(p.gv);
   state.inputEvents.push({ type: 'pad-deactivate', gu: p.gu, gv: p.gv, key: p.audioKey, source, t: performance.now() });
   updateLitInstances();
   return { active: false, gu: p.gu, gv: p.gv, audioKey: p.audioKey };
@@ -875,39 +926,65 @@ function triggerPadByIndex(i, source) {
 function schedulerTick() {
   const a = state.audio;
   if (!a.ctx || a.ctx.state !== 'running') return;
-  if (a.initialSelectionPending && state.active.size > 0) {
-    // Immediate single-sample feedback once the AudioContext is actually running.
-    a.initialSelectionPending = false;
-    for (const idx of state.active) {
-      const p = padList[idx];
-      if (p) { loadPadBuffer(p); triggerPadSoundNow(p); }
-    }
-  }
-  // Authored launchpad transport: 0.8700000048 s beat (69 BPM), 8-step delay chain.
-  // On step 8 play selected pads; alternate all selected pads (cycle 0) and only
-  // shortAudio keys (cycle 1). Never retrigger every 500 ms.
-  const BEAT = 0.8700000048;
-  if (a.nextBeatTime < a.ctx.currentTime - 1.0) a.nextBeatTime = a.ctx.currentTime + 0.05;
-  while (a.nextBeatTime < a.ctx.currentTime + 0.18) {
-    const t = a.nextBeatTime;
-    a.step = (a.step || 0) + 1;
-    if (a.step >= 8) {
-      a.beatQueue.push(t);
-      const active = [...state.active].map(idx => padList[idx]).filter(Boolean);
-      if (active.length > 0) {
-        const cycle = (a.interval || 0) % 2;
-        for (const p of active) {
-          if (cycle === 1 && !SHORT_AUDIO.has(String(p.audioKey))) continue;
-          const buf = a.buffers.get(p.audioKey);
-          if (buf) playBufferAt(buf, t, 0.6);
-          else playSynthAt(p, t);
-        }
-        a.interval = (cycle + 1) % 2;
+  // Authored Kismet launchpad transport (mined from Level_MMO_Launchpad.goat):
+  // SeqVar_Float_1 = 0.8700000047683716 s (69 BPM) drives the 8 SeqAct_Delay nodes
+  // that reveal the 8 Thermos_02 BassLit column indicators in sequence. Each
+  // column's selected pad SoundCue (C<col>Loop, e.g. 5A..5H for gridV=4) plays
+  // once for its authored length (4/8/16/32 beats) when its thermos circle lights.
+  // If a previous 2x/4x cue is still sounding at the next column step it is not
+  // retriggered (skip); shorter cues finish and leave authored silence until the
+  // next whole-board cycle. Selection changes do Stop -> Play on that column.
+  const BEAT = 0.8700000047683716;
+  const BEAT_MS = BEAT * 1000;
+  if (!a.colEnd) a.colEnd = new Array(8).fill(0);
+  if (!a.colSource) a.colSource = new Array(8).fill(null);
+  if (!a.columnLog) a.columnLog = [];
+  const nowPerf = performance.now();
+  const curIdx = Math.floor(Math.max(0, nowPerf - state.transportStart) / BEAT_MS);
+  // The next boundary (curIdx+1) is where the visual thermosStep advances to
+  // (curIdx+1)%8. Schedule every boundary in the next 180 ms at its exact wall
+  // time converted to AudioContext time, so the cue starts when its circle lights.
+  let nextIdx = a.nextStepIdx;
+  if (nextIdx === undefined || nextIdx <= curIdx) nextIdx = curIdx + 1;
+  const boundaryT = (idx) => state.transportStart + idx * BEAT_MS;
+  while (boundaryT(nextIdx) - nowPerf < 180) {
+    const leadMs = boundaryT(nextIdx) - nowPerf;
+    if (leadMs < -120) { nextIdx = curIdx + 1; continue; }
+    const t = a.ctx.currentTime + Math.max(0, leadMs) / 1000;
+    const col = ((nextIdx % 8) + 8) % 8;
+    a.step = col;
+    if ((nextIdx % 8) === 0) a.cycle = (a.cycle || 0) + 1;
+    nextIdx++;
+    let p = null;
+    for (const idx of state.active) { const q = padList[idx]; if (q && q.gv === col) { p = q; break; } }
+    if (p) {
+      const buf = a.buffers.get(p.audioKey);
+      // A cue of <= one whole-board cycle (<= 8 beats: 4 or 8 beats) loops at its
+      // column's next thermos step; longer 16/32-beat cues sound once and are
+      // skipped while still ringing (2x / 4x whole-board cycles).
+      const isShort = !!buf && buf.duration <= 8 * BEAT * 1.05;
+      const canPlay = isShort || (a.colEnd[col] || 0) <= t + 0.005;
+      if (buf && canPlay) {
+        const prev = a.colSource[col];
+        if (prev) { try { prev.stop(t); } catch {} }
+        a.colSource[col] = playBufferAt(buf, t, 0.6);
+        a.colEnd[col] = t + buf.duration;
+        a.columnScheduled = (a.columnScheduled || 0) + 1;
+        a.columnLog.push({ t: +t.toFixed(3), col, key: p.audioKey, beats: Math.round(buf.duration / BEAT), cycles: +(buf.duration / (BEAT * 8)).toFixed(2), action: isShort ? 'play-loop' : 'play' });
+      } else if (buf) {
+        a.columnSkipped = (a.columnSkipped || 0) + 1;
+        a.columnLog.push({ t: +t.toFixed(3), col, key: p.audioKey, action: 'skip-still-sounding', endIn: +(a.colEnd[col] - t).toFixed(3) });
+      } else {
+        loadPadBuffer(p);
+        a.colSource[col] = playSynthAt(p, t);
+        a.colEnd[col] = t + 0.25;
+        a.columnScheduled = (a.columnScheduled || 0) + 1;
+        a.columnLog.push({ t: +t.toFixed(3), col, key: p.audioKey, action: 'synth-fallback' });
       }
-      a.step = 0;
+      if (a.columnLog.length > 160) a.columnLog.shift();
     }
-    a.nextBeatTime += BEAT;
   }
+  a.nextStepIdx = nextIdx;
 }
 
 // ---------- input ----------
@@ -927,10 +1004,14 @@ function toggleRagdoll() {
     state.ragdoll = false;
     g.x = state.spawnX; g.z = state.spawnZ; g.y = 0; g.vy = 0; g.vx = 0; g.vz = 0;
     g.roll = 0; g.pitch = 0; g.yaw = state.camYaw;
+    g.grounded = true; state.landRemain = 0; state.airStart = null; g.clip = 'Idle';
   }
+  const rb = document.getElementById('ragdollButton');
+  if (rb) rb.setAttribute('aria-pressed', state.ragdoll ? 'true' : 'false');
 }
 window.addEventListener('keydown', (e) => {
   if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+  if (e.code === 'Space' && !e.repeat) state.jumpQueued = true;
   state.keyDown.add(e.code);
   state.inputEvents.push({ type: 'keydown', code: e.code, t: performance.now() });
   ensureAudio();
@@ -945,6 +1026,11 @@ window.addEventListener('keydown', (e) => {
   }
 });
 window.addEventListener('keyup', (e) => { state.keyDown.delete(e.code); });
+// Authored GGCameraModeOrbital defaults (player-data.json / live game console):
+// mCameraLookAtOffset 50, mDesiredZoomDistance 420, mZoomUnit 50, range [20,1500],
+// OnBecomeActive pitch -3072 rotators = -16.875 deg, horizontal FOV 70 deg.
+const CAM_ZOOM_MIN = 20, CAM_ZOOM_MAX = 1500, CAM_ZOOM_STEP = 50;
+const CAM_LOOK_SPEED = 0.003;
 let drag = null;
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
@@ -963,11 +1049,133 @@ window.addEventListener('pointermove', (e) => {
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
   if (Math.abs(dx) + Math.abs(dy) > 0) {
     drag.dragged = true;
-    state.camYaw -= dx * 0.004;
-    state.camPitch = Math.max(-1.2, Math.min(0.4, state.camPitch + dy * 0.004));
+    // GGCameraModeOrbital / base renderer drag: euler.y -= dx*0.003, euler.x -= dy*0.003
+    state.camYaw -= dx * CAM_LOOK_SPEED;
+    const maxP = Math.PI / 2 - 0.01;
+    state.camPitch = Math.max(-maxP, Math.min(maxP, state.camPitch - dy * CAM_LOOK_SPEED));
     drag.x = e.clientX; drag.y = e.clientY;
   }
 });
+// Authored wheel zoom: DefaultInput.ini MouseScrollUp=GBA_ZoomIn / MouseScrollDown=GBA_ZoomOut,
+// GGCameraModeOrbital mZoomUnit=50, mMinZoomDistance=20, mMaxZoomDistance=1500.
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const dir = e.deltaY < 0 ? -1 : (e.deltaY > 0 ? 1 : 0);
+  if (!dir) return;
+  state.camDist = Math.max(CAM_ZOOM_MIN, Math.min(CAM_ZOOM_MAX, state.camDist + dir * CAM_ZOOM_STEP));
+  state.inputEvents.push({ type: 'wheel', dist: state.camDist, t: performance.now() });
+}, { passive: false });
+
+// ---------- mobile touch HUD (phone aspect only; see #touchControls CSS) ----------
+function setupTouchControls() {
+  const root = document.getElementById('touchControls');
+  const stick = document.getElementById('moveStick');
+  if (!root || !stick) return;
+  const ring = stick.querySelector('[data-stick-ring]');
+  const knob = stick.querySelector('[data-stick-knob]');
+  let ptrId = null, originX = 0, originY = 0, ringX = 0, ringY = 0, radius = 44;
+  const DEAD = 0.14;
+  const syncStick = () => {
+    const active = ptrId !== null;
+    stick.classList.toggle('stick-active', active);
+    state.touch.active = active;
+    if (!active) {
+      state.touch.forward = 0; state.touch.right = 0; state.touch.magnitude = 0;
+      if (ring) ring.style.transform = '';
+      if (knob) knob.style.transform = '';
+    }
+  };
+  stick.addEventListener('pointerdown', (e) => {
+    if (ptrId !== null) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const rect = stick.getBoundingClientRect();
+    originX = e.clientX; originY = e.clientY;
+    ringX = e.clientX - rect.left; ringY = e.clientY - rect.top;
+    const rw = ring ? ring.getBoundingClientRect().width : 0;
+    radius = rw > 0 ? rw / 2 : Math.max(24, Math.min(rect.width, rect.height) * 0.4);
+    ptrId = e.pointerId;
+    if (ring) ring.style.transform = `translate(${ringX}px, ${ringY}px)`;
+    if (knob) knob.style.transform = `translate(${ringX}px, ${ringY}px)`;
+    state.touch.forward = 0; state.touch.right = 0; state.touch.magnitude = 0;
+    state.touch.active = true;
+    syncStick();
+    stick.classList.add('stick-active');
+    state.inputEvents.push({ type: 'touch-stick', t: performance.now() });
+    ensureAudio();
+    try { stick.setPointerCapture?.(ptrId); } catch {}
+  });
+  stick.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== ptrId) return;
+    const dx = e.clientX - originX, dy = e.clientY - originY;
+    const d = Math.hypot(dx, dy);
+    const clamp = d > radius ? radius / d : 1;
+    if (knob) knob.style.transform = `translate(${ringX + dx * clamp}px, ${ringY + dy * clamp}px)`;
+    if (d > DEAD * radius) {
+      const mag = Math.min(1, d / radius);
+      state.touch.forward = -dy / d * mag;
+      state.touch.right = dx / d * mag;
+      state.touch.magnitude = mag;
+    } else {
+      state.touch.forward = 0; state.touch.right = 0; state.touch.magnitude = 0;
+    }
+  });
+  const endStick = (e) => {
+    if (e.pointerId !== ptrId) return;
+    ptrId = null;
+    syncStick();
+  };
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) stick.addEventListener(type, endStick);
+
+  const jump = document.getElementById('jumpButton');
+  if (jump) {
+    const up = () => { state.keyDown.delete('Space'); jump.classList.remove('held'); };
+    jump.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      ensureAudio();
+      state.keyDown.add('Space');
+      state.jumpQueued = true;
+      jump.classList.add('held');
+      state.inputEvents.push({ type: 'touch-jump', t: performance.now() });
+      try { jump.setPointerCapture?.(e.pointerId); } catch {}
+    });
+    jump.addEventListener('pointerup', up);
+    jump.addEventListener('pointercancel', up);
+    jump.addEventListener('lostpointercapture', up);
+    jump.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  const rag = document.getElementById('ragdollButton');
+  if (rag) {
+    rag.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      ensureAudio();
+      toggleRagdoll();
+      rag.classList.add('held');
+      state.inputEvents.push({ type: 'touch-ragdoll', t: performance.now() });
+    });
+    for (const type of ['pointerup', 'pointercancel']) rag.addEventListener(type, () => rag.classList.remove('held'));
+    rag.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  const head = document.getElementById('headbuttButton');
+  if (head) {
+    const up = () => { head.setAttribute('aria-pressed', 'false'); head.classList.remove('held'); };
+    head.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      ensureAudio();
+      if (!state.ragdoll) state.headbuttUntil = performance.now() + 200;
+      head.setAttribute('aria-pressed', 'true');
+      head.classList.add('held');
+      state.inputEvents.push({ type: 'touch-headbutt', t: performance.now() });
+      try { head.setPointerCapture?.(e.pointerId); } catch {}
+    });
+    head.addEventListener('pointerup', up);
+    head.addEventListener('pointercancel', up);
+    head.addEventListener('lostpointercapture', up);
+    head.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  window.addEventListener('blur', () => { ptrId = null; syncStick(); state.keyDown.delete('Space'); });
+  window.addEventListener('resize', () => { if (ptrId !== null) { ptrId = null; syncStick(); } });
+}
 
 // ---------- goat & pad gameplay ----------
 function findPadAt(x, z) {
@@ -1068,6 +1276,30 @@ function updatePhysics(dt) {
     }
   }
 }
+// Base-game movement / jump constants mined from the live Level_MMO_Launchpad
+// pawn (repo/docs/evidence/core-movement/values.txt, dashboard/3d/player-data.json):
+// JumpZ 650 (both GGGoatMMO pawns), WorldGravityZ -750 (native jump trace:
+// 8.15s vz=+650 -> 9.92s landing = 1.733 s air, 281.67 u apex), GroundSpeed /
+// mWalkSpeed 500, mSprintSpeed 1200, AccelRate 1175, mReverseAccelRate 425,
+// AirControl 0.4 (air accel 470), AirSpeed 2000, GroundFriction 8,
+// SlowVelocity 10, TerminalVelocity 4000.
+const JUMP_Z = 650, GRAVITY_Z = 750, TERMINAL_VELOCITY = 4000;
+const WALK_SPEED = 500, SPRINT_SPEED = 1200, GROUND_ACCEL = 1175, REVERSE_ACCEL = 425;
+const AIR_CONTROL = 0.4, AIR_ACCEL = GROUND_ACCEL * AIR_CONTROL, AIR_SPEED = 2000;
+const GROUND_FRICTION = 8, SLOW_VELOCITY = 10;
+// Authored Goat_AnimTree UDKAnimBlendByFall (GoatGame.u export 15396):
+// PreLandTime 0.1 s with the published *1.5 look-ahead; ChildBlendTimes
+// [Up/Jump 0.1, Down/JumpIdle 1.0, PreLand 0.1, Land 0.1]; Land clip 0.3333 s.
+const PRELAND_TIME = 0.10000000149011612, PRELAND_LOOKAHEAD = 1.5;
+const FALL_BLEND = { Jump: 0.1, JumpIdle: 1.0, PreLand: 0.1, Land: 0.1 };
+const LAND_HOLD = 0.3333333432674408;
+function setGoatClip(g, clip, now) {
+  if (g.clip !== clip) {
+    state.fallTransitions.push({ t: +now.toFixed(1), from: g.clip, to: clip, y: +g.y.toFixed(1), vy: +g.vy.toFixed(1), grounded: !!g.grounded });
+    if (state.fallTransitions.length > 128) state.fallTransitions.shift();
+  }
+  g.clip = clip;
+}
 function updateGame(dt) {
   const g = state.goat;
   let mx = 0, mz = 0;
@@ -1098,6 +1330,7 @@ function updateGame(dt) {
       g.y = 0; g.vy = 0; g.vx = 0; g.vz = 0;
       g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
       g.yaw = state.camYaw;
+      g.grounded = true; state.landRemain = 0; state.airStart = null;
       state.ragdollTime = 0;
     }
     moving = true;
@@ -1106,37 +1339,121 @@ function updateGame(dt) {
     if (state.keyDown.has('KeyS') || state.keyDown.has('ArrowDown')) mz -= 1;
     if (state.keyDown.has('KeyD') || state.keyDown.has('ArrowRight')) mx += 1;
     if (state.keyDown.has('KeyA') || state.keyDown.has('ArrowLeft')) mx -= 1;
+    if (state.touch.magnitude > 0) { mx += state.touch.right; mz += state.touch.forward; }
     const sprint = state.keyDown.has('ShiftLeft') || state.keyDown.has('ShiftRight');
-    const speed = sprint ? 900 : 520;
-    if (mx || mz) {
-      const len = Math.hypot(mx, mz);
+    const len = Math.hypot(mx, mz);
+    const mag = Math.min(1, len);
+    let dx = 0, dz = 0;
+    if (len > 1e-4) {
       const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
       // Screen right = forward x up = (-cos yaw, 0, sin yaw); D/Right moves screen-right.
       const rx = -Math.cos(state.camYaw), rz = Math.sin(state.camYaw);
-      const dx = (fx * mz + rx * mx) / len, dz = (fz * mz + rz * mx) / len;
-      g.x += dx * speed * dt;
-      g.z += dz * speed * dt;
+      dx = (fx * mz + rx * mx) / len; dz = (fz * mz + rz * mx) / len;
       g.yaw = Math.atan2(dx, dz);
-      g.x = Math.max(9100, Math.min(16400, g.x));
-      g.z = Math.max(14150, Math.min(19750, g.z));
-      moving = true;
-      moveSpeed = speed;
       state.lastInputAt = performance.now();
     }
-    if ((state.keyDown.has('Space')) && g.y <= 0.01 && g.vy <= 0) {
-      g.vy = 620;
-      state.keyDown.delete('Space');
+    const airborne = !g.grounded || g.y > 0.0001;
+    if (!airborne) {
+      // APawn::physWalking -> CalcVelocity: AccelRate 1175 (mReverseAccelRate 425
+      // when reversing), GroundSpeed 500 / sprint 1200, GroundFriction 8 braking
+      // with SLOWVELOCITY 10 snap to zero.
+      if (mag > 0) {
+        const maxSpeed = (sprint ? SPRINT_SPEED : WALK_SPEED) * mag;
+        const tvx = dx * maxSpeed, tvz = dz * maxSpeed;
+        const dvx = tvx - g.vx, dvz = tvz - g.vz;
+        const dl = Math.hypot(dvx, dvz);
+        const rate = (g.vx * dx + g.vz * dz) < 0 ? REVERSE_ACCEL : GROUND_ACCEL;
+        const step = rate * dt;
+        if (dl <= step) { g.vx = tvx; g.vz = tvz; }
+        else { g.vx += dvx / dl * step; g.vz += dvz / dl * step; }
+      } else {
+        const decay = Math.exp(-GROUND_FRICTION * dt);
+        g.vx *= decay; g.vz *= decay;
+        if (Math.hypot(g.vx, g.vz) < SLOW_VELOCITY) { g.vx = 0; g.vz = 0; }
+      }
+    } else if (mag > 0) {
+      // APawn::physFalling TickAirControl: AirControl 0.4 * AccelRate 1175 = 470,
+      // horizontal speed clamped to AirSpeed 2000.
+      g.vx += dx * AIR_ACCEL * mag * dt;
+      g.vz += dz * AIR_ACCEL * mag * dt;
+      const hs = Math.hypot(g.vx, g.vz);
+      if (hs > AIR_SPEED) { g.vx *= AIR_SPEED / hs; g.vz *= AIR_SPEED / hs; }
     }
-    if (g.vy !== 0 || g.y > 0) {
-      g.vy -= 1700 * dt;
-      g.y += g.vy * dt;
-      if (g.y <= 0) { g.y = 0; g.vy = 0; }
+    g.x += g.vx * dt;
+    g.z += g.vz * dt;
+    if (g.x < 9100) { g.x = 9100; if (g.vx < 0) g.vx = 0; }
+    if (g.x > 16400) { g.x = 16400; if (g.vx > 0) g.vx = 0; }
+    if (g.z < 14150) { g.z = 14150; if (g.vz < 0) g.vz = 0; }
+    if (g.z > 19750) { g.z = 19750; if (g.vz > 0) g.vz = 0; }
+    // Headbutt (touch action button): short forward lunge along the camera heading.
+    if (state.headbuttUntil && performance.now() < state.headbuttUntil) {
+      const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
+      g.x = Math.max(9100, Math.min(16400, g.x + fx * 900 * dt));
+      g.z = Math.max(14150, Math.min(19750, g.z + fz * 900 * dt));
+      g.yaw = state.camYaw;
+      moving = true;
+      if (moveSpeed < 620) moveSpeed = 620;
+    }
+    // UE3 APawn::DoJump: JumpZ 650 from the ground on the press edge (held Space
+    // does not auto-bunny-hop; a tap shorter than one frame is still queued).
+    if (state.jumpQueued) {
+      state.jumpQueued = false;
+      state.jumpDebug = { grounded: g.grounded, y: g.y, vy: g.vy, t: performance.now() };
+      if (g.grounded && g.y <= 0.01 && g.vy <= 0) {
+        g.vy = JUMP_Z;
+        g.grounded = false;
+        state.landRemain = 0;
+        state.airStart = performance.now();
+        state.jumpEvents.push({ t: +state.airStart.toFixed(1), x: +g.x.toFixed(1), z: +g.z.toFixed(1) });
+        if (state.jumpEvents.length > 32) state.jumpEvents.shift();
+        state.keyDown.delete('Space');
+      }
+    }
+    // APawn::physFalling: gravity -750 (native jump trace 1.733 s air time),
+    // TerminalVelocity 4000; landing clamps y=0 and triggers Land hold.
+    if (!g.grounded || g.y > 0 || g.vy !== 0) {
+      const vy0 = g.vy;
+      if (!g.grounded) g.vy = Math.max(-TERMINAL_VELOCITY, vy0 - GRAVITY_Z * dt);
+      // Trapezoidal vertical step matches the continuous 650/-750 ballistic arc
+      // (apex 281.25 u, air time 1.733 s) independent of 60 Hz frame phase.
+      g.y += (vy0 + g.vy) * 0.5 * dt;
+      if (g.y <= 0) {
+        if (!g.grounded) {
+          state.lastLanding = {
+            t: +performance.now().toFixed(1),
+            airTime: state.airStart != null ? +((performance.now() - state.airStart) / 1000).toFixed(3) : null,
+            impactVy: +g.vy.toFixed(1),
+          };
+          state.landRemain = LAND_HOLD;
+          state.airStart = null;
+        }
+        g.y = 0; g.vy = 0; g.grounded = true;
+      }
     }
   }
-  g.speed = moveSpeed;
-  // Authored goat locomotion state (goat.js): Idle <=10, Run below 554, Sprint >=554.
   if (!state.ragdoll) {
-    g.clip = moveSpeed > 10 ? (moveSpeed >= 554 ? 'Sprint' : 'Run') : 'Idle';
+    const nowMs = performance.now();
+    const hSpeed = Math.hypot(g.vx || 0, g.vz || 0);
+    let clip;
+    if (!g.grounded || g.y > 0.001) {
+      // UDKAnimBlendByFall (Goat_AnimTree): rising -> Up/Jump; descending ->
+      // Down/JumpIdle; descending with floor inside PreLandTime*1.5 look-ahead
+      // -> PreLand. Positive vertical velocity re-enters Jump (pad bounce rule).
+      if (g.vy > 0) clip = 'Jump';
+      else if (g.y + g.vy * PRELAND_TIME * PRELAND_LOOKAHEAD <= 0) clip = 'PreLand';
+      else clip = 'JumpIdle';
+    } else if (state.landRemain > 0) {
+      state.landRemain = Math.max(0, state.landRemain - dt);
+      clip = 'Land';
+    } else {
+      // Authored goat locomotion state (goat.js): Idle <=10, Run below 554, Sprint >=554.
+      clip = hSpeed > 10 ? (hSpeed >= 554 ? 'Sprint' : 'Run') : 'Idle';
+    }
+    setGoatClip(g, clip, nowMs);
+    g.speed = moveSpeed > hSpeed ? moveSpeed : hSpeed;
+    if (hSpeed > 1) moving = true;
+  } else {
+    g.speed = moveSpeed;
   }
   updatePhysics(dt);
   // Pad activation: entering a pad toggles it (radio column); don't re-toggle while standing on it.
@@ -1144,23 +1461,21 @@ function updateGame(dt) {
   g.onPad = pad ? pad.gridKey : null;
   if (pad && pad.index !== state.lastStepPad && moving) togglePad(pad, 'step');
   state.lastStepPad = pad ? pad.index : -1;
-  // Visual beat clock (69 BPM = 870 ms, matching the authored 8-step Launchpad delay chain).
+  // Visual thermos clock: exact authored SeqVar_Float_1 interval 0.8700000047683716 s.
+  // Step k (0..7) lights thermos column k; the 8-step cycle repeats.
   const now = performance.now();
-  if (now - state.lastBeatTime >= 870) {
-    state.lastBeatTime += 870 * Math.floor((now - state.lastBeatTime) / 870);
-    state.beats++;
+  const BEAT_MS = 870.0000047683716;
+  const stepIdx = Math.floor(Math.max(0, now - state.transportStart) / BEAT_MS);
+  if (stepIdx !== state.transportStepIdx) {
+    state.transportStepIdx = stepIdx;
+    state.beats = stepIdx + 1;
     state.beatPulse = 1.0;
+    state.thermosStep = ((stepIdx % 8) + 8) % 8;
+    state.thermosCycle = Math.floor(stepIdx / 8);
+    state.transportLog.push({ step: state.thermosStep + 1, cycle: state.thermosCycle, t: +now.toFixed(1) });
+    if (state.transportLog.length > 128) state.transportLog.shift();
   }
   state.beatPulse = Math.max(0, state.beatPulse - dt * 3.2);
-  // Drain audio beat queue for visual sync when audio is running.
-  const a = state.audio;
-  if (a.ctx && a.ctx.state === 'running' && a.beatQueue) {
-    const ct = a.ctx.currentTime;
-    while (a.beatQueue.length && a.beatQueue[0] <= ct) {
-      a.beatQueue.shift();
-      if (state.beatPulse < 0.85) state.beatPulse = 1.0;
-    }
-  }
 }
 
 // ---------- trigger keys, dancer skinning, camera bookmarks ----------
@@ -1411,7 +1726,10 @@ function buildGoatRig(data) {
     const c = clips[clipName];
     if (!c) return;
     const dur = c.duration;
-    const tt = ((t % dur) + dur) % dur;
+    // Goat_AnimTree: Jump/PreLand/Land are UDKAnimNodeSequence without bLooping
+    // (LoopOnce + clampWhenFinished); Idle/Run/Sprint/JumpIdle loop.
+    const oneShot = clipName === 'Jump' || clipName === 'PreLand' || clipName === 'Land';
+    const tt = oneShot ? Math.min(t, dur) : ((t % dur) + dur) % dur;
     for (let i = 0; i < n; i++) {
       const b = bones[i], tr = c.tracks[i];
       let px = b.position[0], py = b.position[1], pz = b.position[2];
@@ -1450,7 +1768,7 @@ function buildGoatRig(data) {
     vao, count: sub.count, type: sub.type, bones: n, skinned, clips,
     get clip() { return activeClip; },
     get time() { return clipTime; },
-    update(dt, clipName) {
+    update(dt, clipName, blendTime) {
       if (!clipName || !clips[clipName]) return;
       if (clipName !== activeClip) {
         prevSkinned.set(skinned);
@@ -1460,8 +1778,9 @@ function buildGoatRig(data) {
       }
       clipTime += dt;
       evaluate(activeClip, clipTime);
+      const bt = Math.max(0.01, blendTime || 0.12);
       if (fade < 1) {
-        fade = Math.min(1, fade + dt / 0.12);
+        fade = Math.min(1, fade + dt / bt);
         const w = fade * fade * (3 - 2 * fade);
         for (let i = 0; i < skinned.length; i++) skinned[i] = skinned[i] * w + prevSkinned[i] * (1 - w);
       }
@@ -1551,9 +1870,20 @@ function renderFrame(dt) {
     camEye[0] = camTarget[0] - fx * state.camDist;
     camEye[1] = camTarget[1] - fy * state.camDist;
     camEye[2] = camTarget[2] - fz * state.camDist;
+    // Camera boom floor clip: base game clips the boom with an 8-unit probe; keep
+    // the orbital camera above the GoatPad deck when pitching up from below.
+    const minEyeY = groundY + 8;
+    if (camEye[1] < minEyeY) {
+      const denom = camTarget[1] - camEye[1];
+      const t = denom > 1e-3 ? Math.max(0, Math.min(1, (camTarget[1] - minEyeY) / denom)) : 0;
+      camEye[0] = camTarget[0] + (camEye[0] - camTarget[0]) * t;
+      camEye[1] = minEyeY;
+      camEye[2] = camTarget[2] + (camEye[2] - camTarget[2]) * t;
+    }
   }
 
   const proj = mat4Perspective(state.vfov, w / h, 4, 260000, _proj);
+  state.lastCamera = { eye: [camEye[0], camEye[1], camEye[2]], target: [camTarget[0], camTarget[1], camTarget[2]] };
   const camUp = (state.viewOverride && state.viewOverride.up) || UP;
   const view = mat4LookAt(camEye, camTarget, camUp, _view);
   viewProj = mat4Multiply(proj, view, _vp);
@@ -1591,6 +1921,22 @@ function renderFrame(dt) {
         gl.uniform1f(U.basic.useTex, 0.0);
       }
       gl.drawElements(gl.TRIANGLES, d.count, d.type, 0);
+    }
+    if (!passAdd) {
+      for (const o of ledOverlayDraws) {
+        if (o.col > state.thermosStep) continue;
+        const d = o.draw;
+        gl.bindVertexArray(d.vao);
+        gl.uniform3fv(U.basic.color, d.color);
+        gl.uniform1f(U.basic.shade, d.shade);
+        gl.uniform1f(U.basic.alphaTest, 0.0);
+        gl.uniform3fv(U.basic.specColor, d.specColor || [0, 0, 0]);
+        gl.uniform1f(U.basic.specPow, d.specPow || 15.0);
+        gl.uniform2f(U.basic.uvScale, d.uvScale[0], d.uvScale[1]);
+        if (d.tex) { gl.bindTexture(gl.TEXTURE_2D, d.tex); gl.uniform1f(U.basic.useTex, 1.0); }
+        else gl.uniform1f(U.basic.useTex, 0.0);
+        gl.drawElements(gl.TRIANGLES, d.count, d.type, 0);
+      }
     }
     if (passAdd) {
       gl.disable(gl.BLEND); gl.depthMask(true); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -1680,7 +2026,8 @@ function renderFrame(dt) {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, textures.goat_diff);
     if (goatRig) {
-      goatRig.update(dt, state.ragdoll ? null : (g.clip || 'Idle'));
+      const gc = g.clip || 'Idle';
+      goatRig.update(dt, state.ragdoll ? null : gc, FALL_BLEND[gc] ?? 0.12);
       gl.useProgram(goatProg);
       gl.uniformMatrix4fv(U.goat.vp, false, viewProj);
       gl.uniformMatrix4fv(U.goat.model, false, _gOut);
@@ -1828,6 +2175,15 @@ async function init() {
   state.renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
   state.version = gl.getParameter(gl.VERSION);
   window.__launchpad = state;
+  window.__cameraInfo = () => ({
+    yawDeg: state.camYaw * 180 / Math.PI,
+    pitchDeg: state.camPitch * 180 / Math.PI,
+    dist: state.camDist, targetYOff: state.camTargetYOff,
+    vfovDeg: state.vfov * 180 / Math.PI,
+    hfovDeg: 2 * Math.atan(Math.tan(state.vfov / 2) * 1280 / 720) * 180 / Math.PI,
+    eye: state.lastCamera ? state.lastCamera.eye : null,
+    target: state.lastCamera ? state.lastCamera.target : null,
+  });
   window.__props = () => physicsProps.map(p => ({ x: p.x, y: p.y, z: p.z, r: p.r, ang: p.ang, hasTex: !!p.tex, mesh: Object.keys(scene.meshes).find(k => scene.meshes[k] === p.mesh) }));
   window.__setView = setView;
   window.__preparePadView = () => {
@@ -1843,9 +2199,10 @@ async function init() {
     activatePad(p, 'eval');
     return { index: p.index, cat: p.cat, audioKey: p.audioKey, active: state.active.has(p.index) };
     };
-  window.__padCatalog = () => padList.map(p => ({ index: p.index, cat: p.cat, audioKey: p.audioKey }));
+  window.__padCatalog = () => padList.map(p => ({ index: p.index, cat: p.cat, audioKey: p.audioKey, gu: p.gu, gv: p.gv }));
   window.__resetSpawn = (keepActive) => {
     state.goat.x = state.spawnX; state.goat.z = state.spawnZ; state.goat.y = 0; state.goat.vx = 0; state.goat.vz = 0; state.goat.vy = 0;
+    state.goat.grounded = true; state.landRemain = 0; state.airStart = null; state.jumpQueued = false;
     state.ragdoll = false; state.ragdollStart = null;
     state.camYaw = (scene.header.camera.yawDeg ?? -118.24) * Math.PI / 180;
     state.camPitch = -15.875 * Math.PI / 180;
@@ -1884,6 +2241,19 @@ async function init() {
     return state.audio.buffers.size;
   };
   window.__sampleAudioRms = sampleAudioRmsOnce;
+  window.__transportState = () => {
+    const a = state.audio;
+    const cols = new Array(8).fill(null);
+    for (const idx of state.active) { const p = padList[idx]; if (p && p.gv >= 0 && p.gv < 8 && !cols[p.gv]) cols[p.gv] = p.audioKey; }
+    return {
+      thermosStep: state.thermosStep, cycle: state.thermosCycle, beats: state.beats,
+      transportLog: state.transportLog.slice(-16), activeColumns: cols,
+      audioStep: a.step !== undefined ? a.step : null, audioCycle: a.cycle || 0,
+      columnScheduled: a.columnScheduled || 0, columnSkipped: a.columnSkipped || 0,
+      columnLog: (a.columnLog || []).slice(-24), selectionLog: (a.selectionLog || []).slice(-12),
+      scheduled: a.scheduled || 0, buffers: a.buffers ? a.buffers.size : 0,
+    };
+  };
   window.__parityInfo = () => ({
     padCount: padList.length,
     uniquePadTextures: state.padTexturesUnique || 0,
@@ -1909,11 +2279,18 @@ async function init() {
     time: goatRig ? goatRig.time : 0,
     stateClip: state.goat.clip,
     speed: state.goat.speed,
+    grounded: state.goat.grounded,
+    y: state.goat.y, vy: state.goat.vy, vx: state.goat.vx, vz: state.goat.vz,
+    landRemain: state.landRemain,
+    lastLanding: state.lastLanding,
+    jumpEvents: state.jumpEvents.slice(-8),
+    transitions: state.fallTransitions.slice(-24),
     skinned: goatRig ? Array.from(goatRig.skinned) : [],
   });
 
   window.__debugGL = () => ({ bonesLoc0: gl.getUniformLocation(dancerProg,'uBones[0]'), bonesLocBase: gl.getUniformLocation(dancerProg,'uBones'), bonesLoc42: gl.getUniformLocation(dancerProg,'uBones[42]'), storedNull: U.dancer.bones===null, err: gl.getError(), dancerTex: !!(dancer && dancer.tex), vao: !!(dancer && dancer.vao), count: dancer && dancer.count });
   state.inputLog = [];
+  setupTouchControls();
   lastTime = performance.now();
   requestAnimationFrame(animate);
   window.dispatchEvent(new CustomEvent('launchpad-ready'));

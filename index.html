@@ -2,23 +2,183 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>GOATPAD 1337 Launchpad</title>
+<link rel="icon" href="data:,">
 <style>
+  :root {
+    --safe-l: env(safe-area-inset-left, 0px);
+    --safe-r: env(safe-area-inset-right, 0px);
+    --safe-b: env(safe-area-inset-bottom, 0px);
+  }
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #10151c; }
   #gl { display: block; width: 100vw; height: 100vh; background: #10151c; cursor: grab; touch-action: none; }
   #gl:active { cursor: grabbing; }
   #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
     color: #cfe8ff; font: 16px system-ui, sans-serif; background: #10151c; z-index: 10; }
   #loading[hidden] { display: none; }
-  #hint { position: fixed; left: 10px; bottom: 8px; color: rgba(235,245,255,0.55);
-    font: 11px system-ui, sans-serif; pointer-events: none; user-select: none; text-shadow: 0 1px 2px #000; }
+
+  /* touch controls: floating left stick and lower-right jump/headbutt/ragdoll
+     cluster, shown for coarse pointers or narrow viewports in goat mode. */
+  body {
+    --jump: 84px; --headbutt: 74px; --ragdoll: 64px;
+    --stick: 124px; --knob: 52px;
+    --gap-h: 8px; --gap-v: 10px;
+    --stagger-head: 0px; --stagger-rag: 0px;
+    --edge-r: 14px; --edge-b: 20px; --edge-l: 22px; --safe-pad: 8px;
+    --group-r: max(var(--edge-r), calc(var(--safe-r) + var(--safe-pad)));
+    --group-b: max(var(--edge-b), calc(var(--safe-b) + var(--safe-pad)));
+    --group-l: max(var(--edge-l), calc(var(--safe-l) + var(--safe-pad)));
+    --group-h: calc(var(--jump) + var(--gap-v) + var(--ragdoll));
+  }
+  @media (orientation: landscape) {
+    body {
+      --jump: 92px; --headbutt: 80px; --ragdoll: 68px;
+      --stick: 136px; --knob: 56px;
+      --gap-h: 8px;
+      --stagger-head: 6px; --stagger-rag: 8px;
+      --group-h: var(--jump);
+    }
+  }
+  @media (max-width: 340px) {
+    body { --jump: 72px; --headbutt: 64px; --ragdoll: 56px; --stick: 112px; --knob: 48px; --gap-h: 6px; }
+  }
+  #touchControls { display: none; position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    transition: opacity .28s ease; }
+  #touchControls > * { pointer-events: auto; }
+  @media (pointer: coarse), (max-width: 700px) {
+    body[data-mode="goat"] #touchControls { display: block; }
+  }
+  body[data-mode="board"] #gl { cursor: pointer; }
+  /* Diegetic Coffee Stain Studios logo button projected pixel-exact onto the
+     bottom-right bezel of the 3D GOATPAD 1337 chassis — pure white pulse. */
+  #boardGoatBadge {
+    position: fixed; z-index: 5; left: -999px; top: -999px;
+    width: 28px; height: 28px; padding: 0; border: none; background: transparent;
+    transform: translate(-50%, -50%);
+    cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+    transition: opacity .22s ease, transform .18s ease;
+  }
+  /* Expanding white ghost pulse of the Coffee Stain logo silhouette itself */
+  #boardGoatBadge::before {
+    content: ''; position: absolute; inset: 0;
+    background: url('./assets/hud/css_logo.webp') center / contain no-repeat;
+    filter: drop-shadow(0 0 6px rgba(255, 255, 255, 0.9));
+    animation: cssLogoWave 1.74s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    pointer-events: none;
+  }
+  #boardGoatBadge .cssLogoImg {
+    position: relative; display: block; width: 100%; height: 100%;
+    pointer-events: none;
+    animation: cssLogoBreathe 1.74s ease-in-out infinite;
+    transition: filter .16s ease, transform .16s ease;
+  }
+  #boardGoatBadge:hover {
+    transform: translate(-50%, -50%) scale(1.14);
+  }
+  #boardGoatBadge:hover .cssLogoImg {
+    animation: none;
+    filter: drop-shadow(0 0 12px rgba(255, 255, 255, 1)) drop-shadow(0 0 4px rgba(255, 255, 255, 0.95));
+  }
+  #boardGoatBadge:active { transform: translate(-50%, -50%) scale(0.95); }
+  body:not([data-mode="board"]) #boardGoatBadge { opacity: 0; pointer-events: none; }
+  @keyframes cssLogoWave {
+    0%   { transform: scale(1.0); opacity: 0.85; }
+    72%  { transform: scale(1.52); opacity: 0; }
+    100% { transform: scale(1.52); opacity: 0; }
+  }
+  @keyframes cssLogoBreathe {
+    0%, 100% { transform: scale(1.0); filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.45)); }
+    45%      { transform: scale(1.06); filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.95)); }
+  }
+  #modeSwitchBtn {
+    position: fixed; z-index: 5; display: inline-flex; align-items: center; gap: 7px;
+    top: max(14px, env(safe-area-inset-top, 14px)); right: max(14px, var(--safe-r));
+    padding: 8px 14px; border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(16, 21, 28, 0.78); color: #f4f7fb;
+    font: 600 13px/1 system-ui, -apple-system, sans-serif; letter-spacing: 0.01em;
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.36);
+    cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+    opacity: 0.84;
+    transition: opacity .25s ease, transform .18s ease, background .15s ease;
+  }
+  #modeSwitchBtn:hover { background: rgba(28, 37, 50, 0.92); opacity: 1; transform: translateY(-1px); }
+  #modeSwitchBtn:active { transform: scale(0.96); }
+  body:not([data-mode="goat"]) #modeSwitchBtn { opacity: 0; pointer-events: none; }
+  #modeSwitchBtn svg { width: 15px; height: 15px; flex: none; }
+  #moveStick { position: absolute; touch-action: none; left: var(--safe-l); top: 0; bottom: 0; width: calc(50% - var(--safe-l)); }
+  #moveStick .stickRing, #moveStick .stickKnob {
+    position: absolute; left: calc(var(--group-l) + var(--stick) / 2); bottom: calc(var(--group-b) + var(--stick) / 2);
+    border-radius: 50%; opacity: 0.52; pointer-events: none; transition: opacity .12s linear;
+  }
+  #moveStick .stickRing { width: var(--stick); height: var(--stick);
+    margin: 0 0 calc(var(--stick) / -2) calc(var(--stick) / -2);
+    background: url('./assets/hud/JoystickArea.webp') center / contain no-repeat; }
+  #moveStick .stickKnob { width: var(--knob); height: var(--knob);
+    margin: 0 0 calc(var(--knob) / -2) calc(var(--knob) / -2);
+    background: url('./assets/hud/JoystickThumb.webp') center / contain no-repeat; }
+  #moveStick.stick-active .stickRing, #moveStick.stick-active .stickKnob {
+    left: 0; top: 0; bottom: auto; opacity: 0.92;
+  }
+  #moveStick.stick-active .stickRing { margin: calc(var(--stick) / -2) 0 0 calc(var(--stick) / -2); }
+  #moveStick.stick-active .stickKnob { margin: calc(var(--knob) / -2) 0 0 calc(var(--knob) / -2); }
+  #touchControls button {
+    position: absolute; display: block; padding: 0; border: 0; border-radius: 50%;
+    background-color: transparent; background-position: center; background-size: contain; background-repeat: no-repeat;
+    cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent;
+    opacity: 0.92; transition: transform .06s ease-out, opacity .06s ease-out;
+  }
+  #touchControls button.held, #touchControls button:active { opacity: 1; transform: scale(0.95); }
+  #jumpButton { right: var(--group-r); bottom: var(--group-b);
+    width: var(--jump); height: var(--jump);
+    background-image: url('./assets/hud/HUD_skillbutton_jump.webp'); }
+  #jumpButton.held, #jumpButton:active {
+    background-image: url('./assets/hud/HUD_skillbutton_jump_pressed.webp'); }
+  #headbuttButton { right: calc(var(--group-r) + var(--jump) + var(--gap-h));
+    bottom: calc(var(--group-b) - var(--stagger-head));
+    width: var(--headbutt); height: var(--headbutt);
+    background-image: url('./assets/hud/HUD_skillbutton_headbutt.webp'); }
+  #headbuttButton.held, #headbuttButton:active, #headbuttButton[aria-pressed="true"] {
+    background-image: url('./assets/hud/HUD_skillbutton_headbutt_pressed.webp'); }
+  #ragdollButton { right: var(--group-r);
+    bottom: calc(var(--group-b) + var(--jump) + var(--gap-v));
+    width: var(--ragdoll); height: var(--ragdoll);
+    background-image: url('./assets/hud/HUD_skillbutton_ragdoll.webp'); }
+  @media (orientation: landscape) {
+    #ragdollButton { right: calc(var(--group-r) + var(--jump) + var(--gap-h) + var(--headbutt) + var(--gap-h));
+      bottom: calc(var(--group-b) - var(--stagger-rag)); }
+  }
+  #ragdollButton.held, #ragdollButton:active, #ragdollButton[aria-pressed="true"] {
+    background-image: url('./assets/hud/HUD_skillbutton_ragdoll_pressed.webp'); }
 </style>
 </head>
-<body>
+<body data-mode="board">
 <canvas id="gl" width="1280" height="720"></canvas>
 <div id="loading">Loading Launchpad…</div>
-<div id="hint">WASD / arrows move · Space jump · drag look · step on pads to play</div>
+<button id="boardGoatBadge" type="button" aria-label="Drop in as Goat" title="Drop in as Goat">
+  <img class="cssLogoImg" src="./assets/hud/css_logo.webp" alt="">
+</button>
+<button id="modeSwitchBtn" type="button" aria-label="Switch to overhead Launchpad soundboard">
+  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <rect x="3" y="3" width="5" height="5" rx="1"/><rect x="9.5" y="3" width="5" height="5" rx="1"/><rect x="16" y="3" width="5" height="5" rx="1"/>
+    <rect x="3" y="9.5" width="5" height="5" rx="1"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><rect x="16" y="9.5" width="5" height="5" rx="1"/>
+    <rect x="3" y="16" width="5" height="5" rx="1"/><rect x="9.5" y="16" width="5" height="5" rx="1"/><rect x="16" y="16" width="5" height="5" rx="1"/>
+  </svg>
+  <span id="modeSwitchLabel">Soundboard</span>
+</button>
+<div id="touchControls">
+  <div id="moveStick" role="group" aria-label="Movement joystick">
+    <div class="stickRing" data-stick-ring aria-hidden="true"></div>
+    <div class="stickKnob" data-stick-knob aria-hidden="true"></div>
+  </div>
+  <button id="ragdollButton" type="button" aria-label="Toggle ragdoll" aria-pressed="false"></button>
+  <button id="headbuttButton" type="button" aria-label="Headbutt" aria-pressed="false"></button>
+  <button id="jumpButton" type="button" aria-label="Jump"></button>
+</div>
+<script src="./ragdoll-lib.js"></script>
+<script src="./static-build-core.js"></script>
 <script type="module" src="./main.js"></script>
 </body>
 </html>
