@@ -473,9 +473,12 @@ const state = {
   physicsBodies: 4,
   ragdollTested: false,
   ragdoll: false,
+  ragdollCtl: null, ragdollCollision: null, ragdollProxies: null, ragdollAccum: 0,
+  ragdollStandUps: 0, ragdollEvents: [], ragdollMountOff: 15,
   goatDisplacement: 0,
   ragdollStart: null,
   viewName: 'spawn',
+  groundY: 35.8, supportTop: 0, collisionHits: 0, collision: null,
   viewOverride: null,
   camTargetYOff: 45,
   dancerScreenBBox: [0, 0, 0, 0],
@@ -989,29 +992,362 @@ function schedulerTick() {
 
 // ---------- input ----------
 const TRIGGER_CODES = ['Digit1','Digit2','Digit3','Digit4','Digit5','Digit6','Digit7','Digit8','Digit9','Digit0','Minus','Equal'];
+
+// ---------- authentic GGGoat ragdoll (mined GGGoat.uc rules + cooked PhysicsAsset) ----------
+// tools/build_ragdoll.mjs bundles the extracted 27-body / 26-joint PhysX solver
+// and GGGoat Ragdoll controller from goatpad dashboard/3d with the cooked
+// goat-ragdoll.json. Coordinates: solver collision space = (-appX, appY, appZ)
+// (the old renderer's sceneRoot X mirror); UE = [cx, -cz, cy].
+function buildRagdollCollision() {
+  const c = state.collision;
+  if (!c) return null;
+  const tris = c.tris;
+  const triBB = [], triN = [];
+  for (let i = 0; i < tris.length; i += 9) {
+    const ax = tris[i], ay = tris[i+1], az = tris[i+2];
+    const bx = tris[i+3], by = tris[i+4], bz = tris[i+5];
+    const cx = tris[i+6], cy = tris[i+7], cz = tris[i+8];
+    triBB.push(Math.min(ax,bx,cx), Math.min(ay,by,cy), Math.min(az,bz,cz),
+               Math.max(ax,bx,cx), Math.max(ay,by,cy), Math.max(az,bz,cz));
+    const e1x = bx-ax, e1y = by-ay, e1z = bz-az, e2x = cx-ax, e2y = cy-ay, e2z = cz-az;
+    let nx = e1y*e2z - e1z*e2y, ny = e1z*e2x - e1x*e2z, nz = e1x*e2y - e1y*e2x;
+    const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+    // walkable floor/ramp triangles: keep the outward normal on the up side
+    if (ny < -0.05) { nx = -nx; ny = -ny; nz = -nz; }
+    triN.push(nx, ny, nz);
+  }
+  // Pad keycap boxes (BuildBlock_01 instanced over the 64 pads): their visual
+  // top is the floor the goat walks on (groundY 35.8, keycap top ~40); the
+  // collision.bin brush base sits 16 units below it. Without these the ragdoll
+  // sinks into the keycap art.
+  const extraBoxes = [];
+  if (typeof padList !== 'undefined' && padList.length && typeof scene !== 'undefined' && scene.meshes && scene.meshes['BuildBlock_01']) {
+    const bb = meshBBox(scene.meshes['BuildBlock_01']);
+    const hx0 = Math.max(Math.abs(bb[0]), Math.abs(bb[3])), hy0 = Math.max(Math.abs(bb[1]), Math.abs(bb[4])), hz0 = Math.max(Math.abs(bb[2]), Math.abs(bb[5]));
+    for (const p of padList) {
+      extraBoxes.push({ cx: p.x, cz: p.z, axx: 1, axz: 0, bxx: 0, bxz: 1,
+        hx: hx0 * p.sx, hz: hz0 * p.sz, y0: p.y - hy0 * p.sy, y1: p.y + hy0 * p.sy });
+    }
+  }
+  const boxes = extraBoxes.length ? c.boxes.concat(extraBoxes) : c.boxes;
+  const tmpV = [0, 0, 0];
+  function closestOnTri(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, out) {
+    const abx = bx-ax, aby = by-ay, abz = bz-az, acx = cx-ax, acy = cy-ay, acz = cz-az;
+    const apx = px-ax, apy = py-ay, apz = pz-az;
+    const d1 = abx*apx + aby*apy + abz*apz, d2 = acx*apx + acy*apy + acz*apz;
+    if (d1 <= 0 && d2 <= 0) { out[0]=ax; out[1]=ay; out[2]=az; return; }
+    const bpx = px-bx, bpy = py-by, bpz = pz-bz;
+    const d3 = abx*bpx + aby*bpy + abz*bpz, d4 = acx*bpx + acy*bpy + acz*bpz;
+    if (d3 >= 0 && d4 <= d3) { out[0]=bx; out[1]=by; out[2]=bz; return; }
+    const vc = d1*d4 - d3*d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+      const v = d1 / (d1 - d3);
+      out[0]=ax + abx*v; out[1]=ay + aby*v; out[2]=az + abz*v; return;
+    }
+    const cpx = px-cx, cpy = py-cy, cpz = pz-cz;
+    const d5 = abx*cpx + aby*cpy + abz*cpz, d6 = acx*cpx + acy*cpy + acz*cpz;
+    if (d6 >= 0 && d5 <= d6) { out[0]=cx; out[1]=cy; out[2]=cz; return; }
+    const vb = d5*d2 - d1*d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+      const w = d2 / (d2 - d6);
+      out[0]=ax + acx*w; out[1]=ay + acy*w; out[2]=az + acz*w; return;
+    }
+    const va = d3*d6 - d5*d4;
+    if (va <= 0 && (d4-d3) >= 0 && (d5-d6) >= 0) {
+      const w = (d4-d3) / ((d4-d3) + (d5-d6));
+      out[0]=bx + (cx-bx)*w; out[1]=by + (cy-by)*w; out[2]=bz + (cz-bz)*w; return;
+    }
+    const denom = 1 / (va + vb + vc);
+    const v = vb * denom, w = vc * denom;
+    out[0]=ax + abx*v + acx*w; out[1]=ay + aby*v + acy*w; out[2]=az + abz*v + acz*w;
+  }
+  const triOut = [0, 0, 0];
+  function sphereContacts(center, radius, sink) {
+    // collision -> app: negate X
+    const px = -center.x, py = center.y, pz = center.z;
+    let count = 0;
+    const cap = sink.capacity !== undefined ? sink.capacity : sink.slots.length;
+    for (let ti = 0, bi = 0, ni = 0; ti < tris.length; ti += 9, bi += 6, ni += 3) {
+      if (count >= cap) break;
+      const Nx = triN[ni], Ny = triN[ni+1], Nz = triN[ni+2];
+      // conservative slab test along N plus AABB
+      const rb = radius;
+      if (px + rb < triBB[bi] || px - rb > triBB[bi+3] ||
+          pz + rb < triBB[bi+2] || pz - rb > triBB[bi+5]) continue;
+      const s0 = (px - tris[ti]) * Nx + (py - tris[ti+1]) * Ny + (pz - tris[ti+2]) * Nz;
+      if (s0 > rb) continue;
+      closestOnTri(px, py, pz, tris[ti],tris[ti+1],tris[ti+2], tris[ti+3],tris[ti+4],tris[ti+5], tris[ti+6],tris[ti+7],tris[ti+8], triOut);
+      const dx = px - triOut[0], dy = py - triOut[1], dz = pz - triOut[2];
+      const d2 = dx*dx + dy*dy + dz*dz;
+      const dist = Math.sqrt(d2);
+      // signed distance of the closest point from the oriented surface plane
+      const signed = (px - triOut[0]) * Nx + (py - triOut[1]) * Ny + (pz - triOut[2]) * Nz;
+      const face = dist < 1e-6 || Math.abs(Math.abs(signed) - dist) < 0.02 * Math.max(1, dist);
+      let nx, ny, nz, depth;
+      if (face) {
+        // face contact: push out along the surface normal; below a floor/ramp
+        // triangle (signed < 0) still pushes up, never through the ground
+        nx = Nx; ny = Ny; nz = Nz; depth = radius - signed;
+        if (!(depth > 0)) continue;
+      } else if (Math.abs(Ny) > 0.5 && signed < 0) {
+        nx = Nx; ny = Ny; nz = Nz; depth = radius - signed;
+      } else {
+        if (d2 > rb * rb) continue;
+        nx = dx/dist; ny = dy/dist; nz = dz/dist; depth = radius - dist;
+      }
+      const slot = sink.slots[count++];
+      slot.normal.set(-nx, ny, nz);
+      slot.point.set(-triOut[0], triOut[1], triOut[2]);
+      slot.depth = depth;
+    }
+    for (let k = 0; k < boxes.length; k++) {
+      if (count >= cap) break;
+      const o = boxes[k];
+      if (py + radius < o.y0 || py - radius > o.y1) continue;
+      const dx = px - o.cx, dz = pz - o.cz;
+      const u = dx * o.axx + dz * o.axz, v = dx * o.bxx + dz * o.bxz;
+      // coarse radial reject using box half extents
+      const reach = o.hx + o.hz + radius;
+      if (u > reach || u < -reach || v > reach || v < -reach) continue;
+      const cu = u > o.hx ? o.hx : (u < -o.hx ? -o.hx : u);
+      const cv = v > o.hz ? o.hz : (v < -o.hz ? -o.hz : v);
+      const cy = py > o.y1 ? o.y1 : (py < o.y0 ? o.y0 : py);
+      const qx = o.cx + cu * o.axx + cv * o.bxx;
+      const qz = o.cz + cu * o.axz + cv * o.bxz;
+      let rx = px - qx, ry = py - cy, rz = pz - qz;
+      const d2 = rx*rx + ry*ry + rz*rz;
+      if (d2 >= radius * radius) continue;
+      let nx, ny, nz, dist, depth;
+      if (d2 > 1e-10) {
+        dist = Math.sqrt(d2); nx = rx/dist; ny = ry/dist; nz = rz/dist; depth = radius - dist;
+      } else {
+        // sphere centre inside the box: push out through the nearest face
+        const dy0 = py - o.y0, dy1 = o.y1 - py, du = o.hx - Math.abs(u), dv = o.hz - Math.abs(v);
+        let best = dy0, face = 0;
+        if (dy1 < best) { best = dy1; face = 1; }
+        if (du < best) { best = du; face = 2; }
+        if (dv < best) { best = dv; face = 3; }
+        if (face === 0) { nx = 0; ny = -1; nz = 0; }
+        else if (face === 1) { nx = 0; ny = 1; nz = 0; }
+        else if (face === 2) { const s = u >= 0 ? 1 : -1; nx = s * o.axx; nz = s * o.axz; ny = 0; }
+        else { const s = v >= 0 ? 1 : -1; nx = s * o.bxx; nz = s * o.bxz; ny = 0; }
+        dist = 0; depth = best + radius;
+        // contact point on the face
+        triOut[0] = px - nx * best; triOut[1] = py - ny * best; triOut[2] = pz - nz * best;
+      }
+      const slot = sink.slots[count++];
+      slot.normal.set(-nx, ny, nz);
+      if (d2 > 1e-10) triOut[0] = qx, triOut[1] = cy, triOut[2] = qz;
+      slot.point.set(-triOut[0], triOut[1], triOut[2]);
+      slot.depth = depth;
+    }
+    sink.count = count;
+    return count;
+  }
+  const contactSink = { count: 0, capacity: 8, slots: Array.from({ length: 8 }, () => ({ normal: { set() {} }, point: { set() {} }, depth: 0 })) };
+  function contactAt(center, half) {
+    const r = Math.max(half.x, half.z);
+    contactSink.count = 0;
+    sphereContacts(center, r, contactSink);
+    return contactSink.count > 0 ? { depth: contactSink.slots[0].depth } : null;
+  }
+  return { sphereContacts, contactAt };
+}
+
+function buildRagdoll(data) {
+  if (!goatRig || !state.collision || !window.RagdollLib) return;
+  const RL = window.RagdollLib;
+  const T = RL.THREE;
+  const proxies = goatRig.bonesData.map((b, i) => ({
+    name: b.name, parent: null,
+    position: new T.Vector3(b.position[0], b.position[1], b.position[2]),
+    quaternion: new T.Quaternion(b.quaternion[0], b.quaternion[1], b.quaternion[2], b.quaternion[3]),
+    matrixWorld: new T.Matrix4(),
+  }));
+  proxies.forEach((b, i) => {
+    const p = goatRig.bonesData[i].parent;
+    b.parent = (p >= 0 && p < i) ? proxies[p] : null;
+  });
+  state.ragdollCollision = buildRagdollCollision();
+  state.ragdollProxies = proxies;
+  state.ragdollScratch = {
+    model: new T.Matrix4(), mount: new T.Matrix4(), localM: new T.Matrix4(), localWorld: new T.Matrix4(),
+    q: new T.Quaternion(), v: new T.Vector3(), s: new T.Vector3(1, 1, 1),
+  };
+  state.ragdollCtl = RL.createRagdollController({
+    data, skeleton: { bones: proxies }, collision: state.ragdollCollision,
+    options: { gravityY: -750, substeps: 2, playerRadius: 25, playerHalfHeight: 46 },
+  });
+}
+
+function goatModelMatrixInto(target, g) {
+  const y = state.groundY + g.y + 48.5;
+  const a = g.yaw + Math.PI, c = Math.cos(a), sn = Math.sin(a), sc = 1.05;
+  const e = target.elements;
+  e[0]=c*sc; e[1]=0; e[2]=-sn*sc; e[3]=0;
+  e[4]=0; e[5]=sc; e[6]=0; e[7]=0;
+  e[8]=sn*sc; e[9]=0; e[10]=c*sc; e[11]=0;
+  e[12]=g.x; e[13]=y; e[14]=g.z; e[15]=1;
+  return target;
+}
+
+// Sync the proxy bone hierarchy from the animated rig in app world space.
+function syncRagdollProxiesFromRig() {
+  if (!state.ragdollCtl) return;
+  const rig = goatRig, ps = state.ragdollProxies, sc = state.ragdollScratch;
+  const g = state.goat;
+  goatModelMatrixInto(sc.model, g);
+  for (let i = 0; i < ps.length; i++) {
+    sc.localM.copy(new (window.RagdollLib.THREE.Matrix4)());
+    sc.localM.elements.set(rig.localMats[i]);
+    const e = sc.localM.elements;
+    ps[i].position.set(e[12], e[13], e[14]);
+    sc.q.setFromRotationMatrix(sc.localM);
+    ps[i].quaternion.copy(sc.q);
+    sc.localWorld.elements.set(rig.worlds[i]);
+    ps[i].matrixWorld.copy(sc.model).multiply(sc.localWorld);
+  }
+}
+
+function updateRagdollGame(dt) {
+  const ctl = state.ragdollCtl, g = state.goat;
+  if (!ctl) return false;
+  if (!ctl.active) {
+    // tick off-state cooldown timer (AllowRagdoll 0.1 s)
+    if (ctl.allowRagdollIn > 0) ctl.step(dt);
+    if (state.ragdoll) state.ragdoll = false;
+    return false;
+  }
+  // fixed 120 Hz controller step as in GGGoat's fixed tick
+  state.ragdollAccum += dt;
+  const h = 1 / 120;
+  let steps = 0;
+  while (state.ragdollAccum >= h && steps < 8) {
+    ctl.step(h);
+    state.ragdollAccum -= h;
+    steps++;
+    if (ctl.state === 'terminating') {
+      const ho = ctl.takeHandoff();
+      if (ho) {
+        const u = ho.location;
+        g.x = -u[0]; g.z = -u[1]; g.y = Math.max(0, u[2] - (state.groundY + 48.5));
+        g.vx = -ho.velocity[0]; g.vz = -ho.velocity[1]; g.vy = ho.velocity[2];
+        g.yaw = -ho.yaw - Math.PI / 2;
+        g.grounded = true; state.landRemain = 0; state.airStart = null; g.clip = 'Idle';
+        state.ragdollStandUps++;
+        state.ragdollEvents.push({ t: +performance.now().toFixed(1), type: 'standup', yaw: +g.yaw.toFixed(3), x: +g.x.toFixed(1), z: +g.z.toFixed(1) });
+        if (state.ragdollEvents.length > 32) state.ragdollEvents.shift();
+      }
+    }
+  }
+  const root = ctl.rootBody();
+  if (ctl.state === 'active' && root) {
+    const p = root.position;
+    // root body collision -> app world (-x, y, z); follow with the pawn/camera
+    g.x = -p.x; g.z = p.z; // camera target tracks 18 units above the solved pawn root (Pawn.Location + look-at offset)
+    g.y = p.y + 18 - (state.groundY + 45);
+    g.vx = -root.velocity.x; g.vz = -root.velocity.z; g.vy = root.velocity.y;
+    if (state.ragdollStart) {
+      const disp = Math.hypot(g.x - state.ragdollStart.x, g.z - state.ragdollStart.z) / 100;
+      if (disp > state.goatDisplacement) state.goatDisplacement = disp;
+    }
+  }
+  if (ctl.state === 'off') {
+    state.ragdoll = false;
+    g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
+    g.grounded = true; state.landRemain = 0; state.airStart = null;
+    const sup = querySupport(g.x, g.z, state.supportTop + Math.abs(g.y) + 300);
+    if (sup !== null) { state.supportTop = sup; state.groundY = sup + state.groundSupportOff; }
+    g.y = 0; g.vy = 0; g.vx = 0; g.vz = 0;
+    const rb = document.getElementById('ragdollButton');
+    if (rb) rb.setAttribute('aria-pressed', 'false');
+  }
+  return true;
+}
+
+// Called in renderFrame after the animation evaluate; writes the solved ragdoll
+// (blended by GGGoat PhysicsWeight while terminating) into the rig skin matrices.
+function applyRagdollPose() {
+  const ctl = state.ragdollCtl, rig = goatRig, ps = state.ragdollProxies, sc = state.ragdollScratch;
+  if (!ctl || !ctl.active) return;
+  const e = sc.model.elements;
+  for (let i = 0; i < 16; i++) e[i] = _gOut[i];
+  for (let i = 0; i < ps.length; i++) {
+    sc.localM.elements.set(rig.localMats[i]);
+    const le = sc.localM.elements;
+    ps[i].position.set(le[12], le[13], le[14]);
+    sc.q.setFromRotationMatrix(sc.localM);
+    ps[i].quaternion.copy(sc.q);
+    sc.localWorld.elements.set(rig.worlds[i]);
+    ps[i].matrixWorld.copy(sc.model).multiply(sc.localWorld);
+  }
+  sc.mount.copy(sc.model);
+  sc.mount.elements[0] = -sc.mount.elements[0];
+  sc.mount.elements[4] = -sc.mount.elements[4];
+  sc.mount.elements[8] = -sc.mount.elements[8];
+  sc.mount.elements[12] = -sc.mount.elements[12];
+  ctl.setMount(sc.mount);
+  ctl.writePose();
+  const qa = [0, 0, 0, 0];
+  for (let i = 0; i < ps.length; i++) {
+    const b = ps[i];
+    qa[0] = b.quaternion.x; qa[1] = b.quaternion.y; qa[2] = b.quaternion.z; qa[3] = b.quaternion.w;
+    mat4FromTQ(b.position.x, b.position.y, b.position.z, qa, rig.localMats[i]);
+  }
+  rig.computeBoneWorld(rig.localMats);
+  for (let i = 0; i < ps.length; i++) {
+    mat4Multiply(rig.worlds[i], rig.invRest[i], _ragTmpM);
+    rig.skinned.set(_ragTmpM, i * 16);
+  }
+}
+const _ragTmpM = new Float32Array(16);
+
 function toggleRagdoll() {
   const g = state.goat;
-  if (!state.ragdoll) {
-    state.ragdoll = true;
-    state.ragdollTested = true;
-    state.ragdollTime = 0;
-    state.ragdollStart = { x: g.x, z: g.z };
-    const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
-    g.vx = fx * 560; g.vz = fz * 560; g.vy = 420;
-    g.roll = 0; g.pitch = 0; g.spinX = 2.8; g.spinZ = 1.9;
-    state.inputEvents.push({ type: 'ragdoll', t: performance.now() });
+  const ctl = state.ragdollCtl;
+  if (!ctl) return;
+  if (ctl.state === 'off') {
+    if (!state.ragdollTested) {
+      state.ragdollTested = true;
+      state.ragdollStart = { x: g.x, z: g.z };
+      state.goatDisplacement = 0;
+    }
+    // refresh proxy bone world matrices from the animated pose before creation
+    syncRagdollProxiesFromRig();
+    // PlayerStartRagdoll -> SetRagdoll(true): inherits pawn velocity, no invented kick.
+    // app velocity -> UE [X,Y,Z] = [-vx, -vz, vy]
+    const velUE = [-(g.vx || 0), -(g.vz || 0), g.vy || 0];
+    const ok = ctl.toggle(velUE);
+    if (ok) {
+      state.ragdoll = true;
+      state.ragdollAccum = 0;
+      const rb0 = ctl.rootBody();
+      if (rb0) state.ragdollMountOff = (state.groundY + g.y + 48.5) - rb0.position.y;
+      g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
+      state.ragdollEvents.push({ t: +performance.now().toFixed(1), type: 'start', velUE: velUE.map(v => +v.toFixed(1)) });
+      if (state.ragdollEvents.length > 32) state.ragdollEvents.shift();
+      state.inputEvents.push({ type: 'ragdoll', t: performance.now() });
+      const rb = document.getElementById('ragdollButton');
+      if (rb) rb.setAttribute('aria-pressed', 'true');
+    }
   } else {
-    state.ragdoll = false;
-    g.x = state.spawnX; g.z = state.spawnZ; g.y = 0; g.vy = 0; g.vx = 0; g.vz = 0;
-    g.roll = 0; g.pitch = 0; g.yaw = state.camYaw;
-    g.grounded = true; state.landRemain = 0; state.airStart = null; g.clip = 'Idle';
+    // GGPlayerInputGame.ToggleRagdoll while ragdolled = one gated StandUp attempt
+    const stood = ctl.requestStandUp();
+    state.inputEvents.push({ type: 'ragdoll-standup-attempt', ok: !!stood, t: performance.now() });
   }
-  const rb = document.getElementById('ragdollButton');
-  if (rb) rb.setAttribute('aria-pressed', state.ragdoll ? 'true' : 'false');
 }
+
 window.addEventListener('keydown', (e) => {
   if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
-  if (e.code === 'Space' && !e.repeat) state.jumpQueued = true;
+  if (e.code === 'Space' && !e.repeat) {
+    if (state.ragdollCtl && state.ragdollCtl.active) {
+      // GGPlayerInputGame.Jump while ragdolled on land = one StandUp attempt
+      state.ragdollCtl.requestStandUpAttempt();
+      state.inputEvents.push({ type: 'ragdoll-jump-attempt', active: state.ragdollCtl.active, t: performance.now() });
+    } else {
+      state.jumpQueued = true;
+    }
+  }
   state.keyDown.add(e.code);
   state.inputEvents.push({ type: 'keydown', code: e.code, t: performance.now() });
   ensureAudio();
@@ -1205,6 +1541,101 @@ function transformPoint(M, x, y, z, out) {
   out[2] = M[2]*x + M[6]*y + M[10]*z + M[14];
   return out;
 }
+
+// ---------- authentic world collision (cooked BodySetup OBBs + brush floor tris) ----------
+// Loaded from assets/collision.bin (built by tools/build_collision.mjs from
+// scene.bin actor matrices and cooked collision bodies.
+function parseCollision(ab) {
+  const dv = new DataView(ab);
+  const nTris = dv.getUint32(0, true), nBoxes = dv.getUint32(4, true);
+  const tris = new Float32Array(nTris * 9);
+  let off = 8;
+  for (let i = 0; i < nTris * 9; i++, off += 4) tris[i] = dv.getFloat32(off, true);
+  const boxes = [];
+  for (let i = 0; i < nBoxes; i++) {
+    const o = off + i * 40;
+    boxes.push({
+      cx: dv.getFloat32(o, true), cz: dv.getFloat32(o + 4, true),
+      axx: dv.getFloat32(o + 8, true), axz: dv.getFloat32(o + 12, true),
+      bxx: dv.getFloat32(o + 16, true), bxz: dv.getFloat32(o + 20, true),
+      hx: dv.getFloat32(o + 24, true), hz: dv.getFloat32(o + 28, true),
+      y0: dv.getFloat32(o + 32, true), y1: dv.getFloat32(o + 36, true),
+    });
+  }
+  return { tris, boxes, nTris, nBoxes };
+}
+// Highest walkable surface at (x,z) not above maxTop; brush deck/ramp triangles
+// plus tops of cooked OBBs (room floor slab, props the goat can step onto).
+function querySupport(x, z, maxTop, radius = 18) {
+  const c = state.collision;
+  if (!c) return null;
+  let best = -Infinity;
+  const tris = c.tris;
+  for (let i = 0; i < tris.length; i += 9) {
+    const ax = tris[i], ay = tris[i+1], az = tris[i+2];
+    const bx = tris[i+3], by = tris[i+4], bz = tris[i+5];
+    const cx = tris[i+6], cy = tris[i+7], cz = tris[i+8];
+    const d = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
+    if (Math.abs(d) < 1e-9) continue;
+    const u = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / d;
+    const v = ((cx - ax) * (z - cz) + (ax - cx) * (x - cx)) / d;
+    const w = 1 - u - v;
+    if (u < -0.02 || v < -0.02 || w < -0.02) continue;
+    const y = u * ay + v * by + w * cy;
+    if (y <= maxTop && y > best) best = y;
+  }
+  for (const o of c.boxes) {
+    if (o.y1 > maxTop || o.y1 <= best) continue;
+    if (o.hx < 20 || o.hz < 20) continue;
+    const dx = x - o.cx, dz = z - o.cz;
+    const u = dx * o.axx + dz * o.axz, v = dx * o.bxx + dz * o.bxz;
+    if (Math.abs(u) <= o.hx + radius && Math.abs(v) <= o.hz + radius) best = o.y1;
+  }
+  return best > -Infinity ? best : null;
+}
+// Resolve horizontal overlap of the pawn circle (radius 25) against cooked OBBs
+// whose vertical span intersects the pawn body (feet..feet+130). Boxes whose
+// top is within step-up range are stepped onto, not treated as walls.
+const PAWN_RADIUS = 25, PAWN_HEIGHT = 130, STEP_UP = 70;
+function resolveWorldXZ(obj, feetY) {
+  const c = state.collision;
+  if (!c) return;
+  let x = obj.x, z = obj.z;
+  const topLimit = feetY + STEP_UP;
+  const head = feetY + PAWN_HEIGHT;
+  for (let iter = 0; iter < 3; iter++) {
+    let pushed = false;
+    for (const o of c.boxes) {
+      if (o.y1 <= topLimit || o.y0 >= head) continue;
+      const dx = x - o.cx, dz = z - o.cz;
+      let u = dx * o.axx + dz * o.axz;
+      let v = dx * o.bxx + dz * o.bxz;
+      const cu = Math.max(-o.hx, Math.min(o.hx, u));
+      const cv = Math.max(-o.hz, Math.min(o.hz, v));
+      const du = u - cu, dv = v - cv;
+      const d2 = du * du + dv * dv;
+      if (d2 >= PAWN_RADIUS * PAWN_RADIUS) continue;
+      let pu, pv, pen;
+      if (d2 > 1e-6) {
+        const d = Math.sqrt(d2);
+        pen = PAWN_RADIUS - d;
+        pu = du / d; pv = dv / d;
+      } else {
+        // center inside the OBB: push out through the nearest face
+        const puIn = o.hx - Math.abs(u), pvIn = o.hz - Math.abs(v);
+        if (puIn < pvIn) { pu = u >= 0 ? 1 : -1; pv = 0; pen = puIn + PAWN_RADIUS; }
+        else { pu = 0; pv = v >= 0 ? 1 : -1; pen = pvIn + PAWN_RADIUS; }
+      }
+      // local push (pu along axis A, pv along axis B) -> world xz
+      x += (pu * o.axx + pv * o.bxx) * pen;
+      z += (pu * o.axz + pv * o.bxz) * pen;
+      state.collisionHits++;
+      pushed = true;
+    }
+    if (!pushed) break;
+  }
+  obj.x = x; obj.z = z;
+}
 function initPhysicsProps() {
   const spawn = padGridKey.get('2,6');
   const bx = spawn ? spawn.x : 14321, bz = spawn ? spawn.z : 15374;
@@ -1235,7 +1666,7 @@ function initPhysicsProps() {
 }
 function updatePhysics(dt) {
   const g = state.goat;
-  const groundY = 35.8;
+  const groundY = state.groundY;
   const floorY = 78;
   const gx = g.x, gy = groundY + g.y + 55, gz = g.z;
   for (const p of physicsProps) {
@@ -1287,6 +1718,17 @@ const JUMP_Z = 650, GRAVITY_Z = 750, TERMINAL_VELOCITY = 4000;
 const WALK_SPEED = 500, SPRINT_SPEED = 1200, GROUND_ACCEL = 1175, REVERSE_ACCEL = 425;
 const AIR_CONTROL = 0.4, AIR_ACCEL = GROUND_ACCEL * AIR_CONTROL, AIR_SPEED = 2000;
 const GROUND_FRICTION = 8, SLOW_VELOCITY = 10;
+// Mined player-data.json pawn.turnSpeed: 2*pi rad/s (360 deg/s). UE3 turns the
+// pawn yaw toward its desired movement direction; no single-frame snap.
+const TURN_SPEED = 6.283185307179586;
+function turnGoatToward(g, targetYaw, dt) {
+  let diff = targetYaw - g.yaw;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  const maxStep = TURN_SPEED * dt;
+  if (Math.abs(diff) <= maxStep) g.yaw = targetYaw;
+  else g.yaw += (diff > 0 ? 1 : -1) * maxStep;
+}
 // Authored Goat_AnimTree UDKAnimBlendByFall (GoatGame.u export 15396):
 // PreLandTime 0.1 s with the published *1.5 look-ahead; ChildBlendTimes
 // [Up/Jump 0.1, Down/JumpIdle 1.0, PreLand 0.1, Land 0.1]; Land clip 0.3333 s.
@@ -1305,36 +1747,11 @@ function updateGame(dt) {
   let mx = 0, mz = 0;
   let moving = false;
   let moveSpeed = 0;
-  if (state.ragdoll) {
-    g.vy -= 1750 * dt;
-    g.y += g.vy * dt;
-    g.x += (g.vx || 0) * dt;
-    g.z += (g.vz || 0) * dt;
-    g.roll += (g.spinX || 0) * dt;
-    g.pitch += (g.spinZ || 0) * dt;
-    state.ragdollTime = (state.ragdollTime || 0) + dt;
-    if (g.y <= 0) {
-      g.y = 0;
-      if (Math.abs(g.vy) > 130) g.vy = -g.vy * 0.34; else g.vy = 0;
-      if (g.y === 0) { g.vx *= 0.72; g.vz *= 0.72; g.spinX *= 0.72; g.spinZ *= 0.72; }
-    }
-    g.x = Math.max(9100, Math.min(16400, g.x));
-    g.z = Math.max(14150, Math.min(19750, g.z));
-    if (state.ragdollStart) {
-      const disp = Math.hypot(g.x - state.ragdollStart.x, g.z - state.ragdollStart.z) / 100;
-      if (disp > state.goatDisplacement) state.goatDisplacement = disp;
-    }
-    // Ragdoll get-up: after the tumble settles the goat stands back up cleanly where it landed.
-    if (state.ragdollTime > 0.58 && g.y <= 0.05) {
-      state.ragdoll = false;
-      g.y = 0; g.vy = 0; g.vx = 0; g.vz = 0;
-      g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
-      g.yaw = state.camYaw;
-      g.grounded = true; state.landRemain = 0; state.airStart = null;
-      state.ragdollTime = 0;
-    }
+  if (state.ragdollCtl && state.ragdollCtl.active) {
+    updateRagdollGame(dt);
     moving = true;
   } else {
+    if (state.ragdollCtl && state.ragdollCtl.allowRagdollIn > 0) updateRagdollGame(dt);
     if (state.keyDown.has('KeyW') || state.keyDown.has('ArrowUp')) mz += 1;
     if (state.keyDown.has('KeyS') || state.keyDown.has('ArrowDown')) mz -= 1;
     if (state.keyDown.has('KeyD') || state.keyDown.has('ArrowRight')) mx += 1;
@@ -1349,7 +1766,7 @@ function updateGame(dt) {
       // Screen right = forward x up = (-cos yaw, 0, sin yaw); D/Right moves screen-right.
       const rx = -Math.cos(state.camYaw), rz = Math.sin(state.camYaw);
       dx = (fx * mz + rx * mx) / len; dz = (fz * mz + rz * mx) / len;
-      g.yaw = Math.atan2(dx, dz);
+      turnGoatToward(g, Math.atan2(dx, dz), dt);
       state.lastInputAt = performance.now();
     }
     const airborne = !g.grounded || g.y > 0.0001;
@@ -1381,18 +1798,43 @@ function updateGame(dt) {
     }
     g.x += g.vx * dt;
     g.z += g.vz * dt;
-    if (g.x < 9100) { g.x = 9100; if (g.vx < 0) g.vx = 0; }
-    if (g.x > 16400) { g.x = 16400; if (g.vx > 0) g.vx = 0; }
-    if (g.z < 14150) { g.z = 14150; if (g.vz < 0) g.vz = 0; }
-    if (g.z > 19750) { g.z = 19750; if (g.vz > 0) g.vz = 0; }
     // Headbutt (touch action button): short forward lunge along the camera heading.
     if (state.headbuttUntil && performance.now() < state.headbuttUntil) {
       const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
-      g.x = Math.max(9100, Math.min(16400, g.x + fx * 900 * dt));
-      g.z = Math.max(14150, Math.min(19750, g.z + fz * 900 * dt));
-      g.yaw = state.camYaw;
+      g.x += fx * 900 * dt;
+      g.z += fz * 900 * dt;
+      turnGoatToward(g, state.camYaw, dt);
       moving = true;
       if (moveSpeed < 620) moveSpeed = 620;
+    }
+    // Authored pawn collision: circle radius 25 swept against cooked BodySetup OBBs.
+    const curSupport = state.supportTop;
+    resolveWorldXZ(g, curSupport + g.y + 17);
+    // Walkable support query (GoatPad deck / World_BSP ramp / cooked floor slabs).
+    const maxStep = curSupport + g.y + STEP_UP;
+    const sup = querySupport(g.x, g.z, maxStep);
+    if (sup !== null) {
+      if (g.grounded) {
+        if (sup >= curSupport - 60) {
+          state.groundY = sup + state.groundSupportOff;
+          state.supportTop = sup;
+          if (sup > curSupport + 0.01) g.y = Math.max(0, g.y - (sup - curSupport));
+        } else {
+          // stepped off an edge: preserve absolute height and start falling
+          const absH = curSupport + g.y;
+          state.supportTop = sup;
+          state.groundY = sup + state.groundSupportOff;
+          g.y = absH - sup;
+          g.grounded = false;
+        }
+      } else if (sup !== curSupport) {
+        // airborne: keep absolute height while the floor reference under us
+        // changes (jumping above the deck or falling past a ledge to the floor).
+        const absH = curSupport + g.y;
+        state.supportTop = sup;
+        state.groundY = sup + state.groundSupportOff;
+        g.y = Math.max(0, absH - sup);
+      }
     }
     // UE3 APawn::DoJump: JumpZ 650 from the ground on the press edge (held Space
     // does not auto-bunny-hop; a tap shorter than one frame is still queued).
@@ -1766,6 +2208,7 @@ function buildGoatRig(data) {
   let activeClip = null, clipTime = 0, fade = 1;
   goatRig = {
     vao, count: sub.count, type: sub.type, bones: n, skinned, clips,
+    bonesData: bones, localMats, worlds, invRest, computeBoneWorld,
     get clip() { return activeClip; },
     get time() { return clipTime; },
     update(dt, clipName, blendTime) {
@@ -1859,7 +2302,7 @@ function renderFrame(dt) {
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
   const g = state.goat;
-  const groundY = 35.8;
+  const groundY = state.groundY;
   if (state.viewOverride) {
     camEye[0] = state.viewOverride.eye[0]; camEye[1] = state.viewOverride.eye[1]; camEye[2] = state.viewOverride.eye[2];
     camTarget[0] = state.viewOverride.target[0]; camTarget[1] = state.viewOverride.target[1]; camTarget[2] = state.viewOverride.target[2];
@@ -2027,7 +2470,8 @@ function renderFrame(dt) {
     gl.bindTexture(gl.TEXTURE_2D, textures.goat_diff);
     if (goatRig) {
       const gc = g.clip || 'Idle';
-      goatRig.update(dt, state.ragdoll ? null : gc, FALL_BLEND[gc] ?? 0.12);
+      goatRig.update(dt, gc, FALL_BLEND[gc] ?? 0.12);
+      if (state.ragdollCtl && state.ragdollCtl.active) applyRagdollPose();
       gl.useProgram(goatProg);
       gl.uniformMatrix4fv(U.goat.vp, false, viewProj);
       gl.uniformMatrix4fv(U.goat.model, false, _gOut);
@@ -2087,12 +2531,15 @@ function animate(now) {
 }
 
 async function init() {
-  const [ab, dancerData, goatRigData] = await Promise.all([
+  const [ab, dancerData, goatRigData, colAb, ragdollData] = await Promise.all([
     fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
     fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
     fetch('assets/goat_rig.json').then(r => { if (!r.ok) throw new Error('goat_rig.json ' + r.status); return r.json(); }),
+    fetch('assets/collision.bin').then(r => { if (!r.ok) throw new Error('collision.bin ' + r.status); return r.arrayBuffer(); }),
+    fetch('assets/goat_ragdoll.json').then(r => { if (!r.ok) throw new Error('goat_ragdoll.json ' + r.status); return r.json(); }),
   ]);
   scene = parseScene(ab);
+  state.collision = parseCollision(colAb);
   // Load every material texture referenced by the authentic world in parallel,
   // plus the 64-tile pad atlas and the goat skin.
   const jobs = [
@@ -2153,6 +2600,10 @@ async function init() {
   state.goat.x = scene.header.spawn ? scene.header.spawn[0] : 14321.0859375;
   state.goat.z = scene.header.spawn ? scene.header.spawn[1] : 15374.7109375;
   state.spawnX = state.goat.x; state.spawnZ = state.goat.z;
+  const spawnSup = querySupport(state.goat.x, state.goat.z, 200);
+  state.supportTop = spawnSup !== null ? spawnSup : 16.2;
+  state.groundSupportOff = 35.8 - state.supportTop;
+  state.groundY = 35.8;
 
   // Goat starts on the authored PlayerStart pad (MELODY, grid 2,6) active, matching the reference.
   const spawnPad = padGridKey.get('2,6');
@@ -2166,6 +2617,7 @@ async function init() {
   if (q.has('pitch')) state.camPitch = parseFloat(q.get('pitch')) * Math.PI / 180;
   if (q.has('dist')) state.camDist = parseFloat(q.get('dist'));
   state.goat.yaw = state.camYaw;
+  buildRagdoll(ragdollData);
   setupTriggerKeys();
   initPhysicsProps();
   computeViews();
@@ -2186,6 +2638,14 @@ async function init() {
   });
   window.__props = () => physicsProps.map(p => ({ x: p.x, y: p.y, z: p.z, r: p.r, ang: p.ang, hasTex: !!p.tex, mesh: Object.keys(scene.meshes).find(k => scene.meshes[k] === p.mesh) }));
   window.__setView = setView;
+  window.__collisionInfo = () => ({
+    boxes: state.collision ? state.collision.nBoxes : 0,
+    groundTris: state.collision ? state.collision.nTris : 0,
+    x: state.goat.x, z: state.goat.z, y: state.goat.y,
+    supportTop: state.supportTop, groundY: state.groundY,
+    grounded: state.goat.grounded, hits: state.collisionHits,
+    velocity: [state.goat.vx || 0, state.goat.vy || 0, state.goat.vz || 0],
+  });
   window.__preparePadView = () => {
     state.active.clear();
     updateLitInstances();
@@ -2202,8 +2662,11 @@ async function init() {
   window.__padCatalog = () => padList.map(p => ({ index: p.index, cat: p.cat, audioKey: p.audioKey, gu: p.gu, gv: p.gv }));
   window.__resetSpawn = (keepActive) => {
     state.goat.x = state.spawnX; state.goat.z = state.spawnZ; state.goat.y = 0; state.goat.vx = 0; state.goat.vz = 0; state.goat.vy = 0;
-    state.goat.grounded = true; state.landRemain = 0; state.airStart = null; state.jumpQueued = false;
-    state.ragdoll = false; state.ragdollStart = null;
+    state.supportTop = querySupport(state.goat.x, state.goat.z, 200) ?? state.supportTop;
+    state.groundY = state.supportTop + state.groundSupportOff; state.goat.grounded = true; state.landRemain = 0; state.airStart = null; state.jumpQueued = false;
+    if (state.ragdollCtl) state.ragdollCtl.abort();
+    state.ragdoll = false; state.ragdollStart = null; state.ragdollAccum = 0;
+    state.goat.roll = 0; state.goat.pitch = 0; state.goat.spinX = 0; state.goat.spinZ = 0;
     state.camYaw = (scene.header.camera.yawDeg ?? -118.24) * Math.PI / 180;
     state.camPitch = -15.875 * Math.PI / 180;
     state.camDist = 495;
@@ -2271,7 +2734,33 @@ async function init() {
     goatClips: goatRig ? Object.keys(goatRig.clips) : [],
     goatClip: state.goat.clip,
     goatSpeed: state.goat.speed,
+    couch: (() => {
+      const ca = scene.header.actors.filter(a => a.mesh === 'Sofa_01' || a.mesh === 'Armchair_01');
+      const mats = ca.map(a => a.mats && a.mats[0] ? { tex: a.mats[0].tex || null, uvScale: a.mats[0].uvs || [1, 1] } : null);
+      const sofaLm = !!(scene.meshes.Sofa_01 && scene.meshes.Sofa_01.hasSeparateLmUv);
+      const armLm = !!(scene.meshes.Armchair_01 && scene.meshes.Armchair_01.hasSeparateLmUv);
+      const ok = ca.length === 2 && mats.every(m => m && m.tex === 'Bed_Fabric2' && m.uvScale[0] === 4 && m.uvScale[1] === 4) && sofaLm && armLm;
+      return { actors: ca.length, materials: mats, sofaSeparateLmUv: sofaLm, armchairSeparateLmUv: armLm, ok };
+    })(),
   });
+  window.__ragdollInfo = () => {
+    const ctl = state.ragdollCtl;
+    if (!ctl) return { available: false };
+    const d = ctl.diagnostics();
+    const root = ctl.rootBody();
+    return {
+      available: true, state: ctl.state, active: ctl.active, physicsWeight: ctl.physicsWeight,
+      elapsed: ctl.elapsed, bodies: ctl.bodies.length, joints: ctl.joints.length,
+      maxJointAnchorResidual: ctl.maxJointAnchorResidual, allowRagdollIn: ctl.allowRagdollIn,
+      contacts: d.contacts, counters: d.counters, standUps: state.ragdollStandUps,
+      root: root ? { position: [root.position.x, root.position.y, root.position.z], velocity: [root.velocity.x, root.velocity.y, root.velocity.z], speed: root.velocity.length() } : null,
+      rules: { minRagdollTimeSeconds: ctl.rules.minRagdollTimeSeconds, standUpThresholdVelocity: ctl.rules.standUpThresholdVelocity, ragdollLandSpeed: ctl.rules.ragdollLandSpeed, gravity: 750, friction: 3.5 },
+      events: state.ragdollEvents.slice(-12),
+      counts: ctl.counters,
+      bones: d.bones.length,
+      bodySample: d.bones.slice(0, 3).map(b => ({ bone: b.bone, mass: b.mass, pos: b.position })),
+    };
+  };
   window.__goatRigInfo = () => ({
     bones: goatRig ? goatRig.bones : 0,
     clips: goatRig ? Object.keys(goatRig.clips) : [],
@@ -2357,7 +2846,7 @@ parseScene = function(arrayBuffer) {
       subs.push({ vao, ibo, count: sm.count, type: sm.type === 'u16' ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT, mat: sm.mat, indices: view });
     }
     gl.bindVertexArray(null);
-    meshes[name] = { vcount: m.vcount, arrays, subs, posData: pos, nrmData: nrm, uvData: uv, lmUvData: lmuv, tanData: tan };
+    meshes[name] = { vcount: m.vcount, arrays, subs, posData: pos, nrmData: nrm, uvData: uv, lmUvData: lmuv, tanData: tan, hasSeparateLmUv: !!m.lmuv };
   }
   return { header, meshes };
 };
