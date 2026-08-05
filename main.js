@@ -467,6 +467,9 @@ const state = {
   camYaw: 28.30078125 * Math.PI / 180,
   camPitch: -15.875 * Math.PI / 180,
   camDist: 495,
+  hfov: 70 * Math.PI / 180,
+  aspect: 1280 / 720,
+  vfov: 2 * Math.atan(Math.tan(35 * Math.PI / 180) * 720 / 1280),
   audio: { ctx: null, master: null, buffers: new Map(), loading: new Set(), voices: 0, scheduled: 0, unlocked: false },
   renderer: '',
   audioRms: {},
@@ -755,12 +758,6 @@ function buildStaticDraws(scene) {
 }
 
 // ---------- audio ----------
-function padSoundSpec(p) {
-  // category pitch for audible fallback while the authentic OGG decodes
-  const map = { Drums: 1.0, FX: 1.5, Bass: 0.5, GoatSoul: 0.75, Melody: 1.25 };
-  for (const k of Object.keys(map)) if (p.cat.includes(k)) return map[k];
-  return 1.0;
-}
 function ensureAudio() {
   if (state.audio.ctx) {
     if (state.audio.ctx.state === 'suspended') state.audio.ctx.resume().catch(() => {});
@@ -790,12 +787,22 @@ function ensureAudio() {
   state.audio.selectionLog = [];
   state.audio.columnScheduled = 0;
   state.audio.columnSkipped = 0;
+  state.audio.columnPending = 0;
   state.audio.cycle = 0;
   // Column steps are scheduled against the same wall clock that drives the visual
   // thermos indicators (state.transportStart + k * 0.8700000047683716 s).
   state.audio.nextStepIdx = undefined;
   state.audio.timer = setInterval(() => schedulerTick(), 80);
   ctx.resume().catch(() => {});
+  // The level's own default selection (cooked PlayerStart_2 sits in the spawn
+  // column, pad 76) and any currently selected pads are the first sounds of a
+  // session: start their authentic OGG fetches immediately, ahead of the lazy
+  // bank sweep, so the first thermos step already has the real cue (the base
+  // game's default pad is audible on its first step, never a filler tone).
+  for (const idx of state.active) {
+    const p = padList[idx];
+    if (p) loadPadBuffer(p);
+  }
   // Kick the authentic sample bank lazily after the user gesture / first playable frame.
   startAudioPrefetch();
   schedulerTick();
@@ -820,8 +827,15 @@ function startAudioPrefetch() {
   const pump = () => {
     if (!state.audio.ctx || idx >= padList.length) return;
     const p = padList[idx++];
-    if (!state.audio.buffers.has(p.audioKey)) loadPadBuffer(p);
-    setTimeout(pump, 140);
+    const a = state.audio;
+    if (!a.buffers.has(p.audioKey) && !a.loading.has(p.audioKey)) {
+      loadPadBuffer(p);
+      setTimeout(pump, 140);
+    } else {
+      // Priority/default keys are already in flight or decoded; do not spend
+      // the spacing delay on them.
+      setTimeout(pump, 0);
+    }
   };
   setTimeout(pump, 250);
 }
@@ -839,22 +853,6 @@ function playBufferAt(buffer, time, gainScale = 0.7) {
   state.audio.voices++;
   state.audio.scheduled++;
   return src;
-}
-function playSynthAt(p, time) {
-  const ctx = state.audio.ctx;
-  const osc = ctx.createOscillator();
-  const g = ctx.createGain();
-  const freq = 180 * padSoundSpec(p);
-  osc.type = 'triangle';
-  osc.frequency.setValueAtTime(freq, time);
-  g.gain.setValueAtTime(0.0001, time);
-  g.gain.exponentialRampToValueAtTime(0.12, time + 0.01);
-  g.gain.exponentialRampToValueAtTime(0.0001, time + 0.22);
-  osc.connect(g); g.connect(state.audio.master);
-  osc.start(time); osc.stop(time + 0.25);
-  state.audio.voices++;
-  state.audio.scheduled++;
-  return osc;
 }
 function stopColumnVoice(col) {
   const a = state.audio;
@@ -978,11 +976,12 @@ function schedulerTick() {
         a.columnSkipped = (a.columnSkipped || 0) + 1;
         a.columnLog.push({ t: +t.toFixed(3), col, key: p.audioKey, action: 'skip-still-sounding', endIn: +(a.colEnd[col] - t).toFixed(3) });
       } else {
+        // Authentic OGG not decoded yet: never substitute a filler tone. Ask
+        // the loader for the real cue (priority) and log the pending step; the
+        // transport will play the authored cue at its next column step.
         loadPadBuffer(p);
-        a.colSource[col] = playSynthAt(p, t);
-        a.colEnd[col] = t + 0.25;
-        a.columnScheduled = (a.columnScheduled || 0) + 1;
-        a.columnLog.push({ t: +t.toFixed(3), col, key: p.audioKey, action: 'synth-fallback' });
+        a.columnPending = (a.columnPending || 0) + 1;
+        a.columnLog.push({ t: +t.toFixed(3), col, key: p.audioKey, action: 'pending-decode' });
       }
       if (a.columnLog.length > 160) a.columnLog.shift();
     }
@@ -1562,7 +1561,16 @@ function parseCollision(ab) {
       y0: dv.getFloat32(o + 32, true), y1: dv.getFloat32(o + 36, true),
     });
   }
-  return { tris, boxes, nTris, nBoxes };
+  // Per-triangle bounds so camera boom sphere tests reject distant triangles cheaply.
+  const triBounds = new Float32Array(nTris * 6);
+  for (let t = 0, o = 0; t < nTris * 9; t += 9, o += 6) {
+    const ax = tris[t], ay = tris[t+1], az = tris[t+2];
+    const bx = tris[t+3], by = tris[t+4], bz = tris[t+5];
+    const cx = tris[t+6], cy = tris[t+7], cz = tris[t+8];
+    triBounds[o] = Math.min(ax, bx, cx); triBounds[o+1] = Math.min(ay, by, cy); triBounds[o+2] = Math.min(az, bz, cz);
+    triBounds[o+3] = Math.max(ax, bx, cx); triBounds[o+4] = Math.max(ay, by, cy); triBounds[o+5] = Math.max(az, bz, cz);
+  }
+  return { tris, boxes, nTris, nBoxes, triBounds };
 }
 // Highest walkable surface at (x,z) not above maxTop; brush deck/ramp triangles
 // plus tops of cooked OBBs (room floor slab, props the goat can step onto).
@@ -1729,6 +1737,32 @@ function turnGoatToward(g, targetYaw, dt) {
   if (Math.abs(diff) <= maxStep) g.yaw = targetYaw;
   else g.yaw += (diff > 0 ? 1 : -1) * maxStep;
 }
+// APawn::ApplyVelocityBraking ported verbatim from the validated base-game
+// controller (goatpad/repo/3d/player.js): substeps <=0.03 s, removes
+// 2 * v * step * GroundFriction per axis, averages the resulting velocity over
+// the tick, and snaps to zero below SLOWVELOCITY or if it would reverse.
+const _brakeOut = [0, 0];
+function brakeGroundVelocity(vx, vz, dt) {
+  const oldx = vx, oldz = vz;
+  let sx = 0, sz = 0, remaining = dt;
+  while (remaining > 0) {
+    const step = Math.min(remaining, 0.03);
+    remaining -= step;
+    vx -= 2 * vx * step * GROUND_FRICTION;
+    vz -= 2 * vz * step * GROUND_FRICTION;
+    if (vx * oldx + vz * oldz > 0) {
+      sx += step * vx / dt;
+      sz += step * vz / dt;
+    }
+  }
+  const sizeSquared = sx * sx + sz * sz;
+  if (oldx * sx + oldz * sz < 0 || sizeSquared < SLOW_VELOCITY * SLOW_VELOCITY) {
+    _brakeOut[0] = 0; _brakeOut[1] = 0;
+  } else {
+    _brakeOut[0] = sx; _brakeOut[1] = sz;
+  }
+  return _brakeOut;
+}
 // Authored Goat_AnimTree UDKAnimBlendByFall (GoatGame.u export 15396):
 // PreLandTime 0.1 s with the published *1.5 look-ahead; ChildBlendTimes
 // [Up/Jump 0.1, Down/JumpIdle 1.0, PreLand 0.1, Land 0.1]; Land clip 0.3333 s.
@@ -1771,22 +1805,29 @@ function updateGame(dt) {
     }
     const airborne = !g.grounded || g.y > 0.0001;
     if (!airborne) {
-      // APawn::physWalking -> CalcVelocity: AccelRate 1175 (mReverseAccelRate 425
-      // when reversing), GroundSpeed 500 / sprint 1200, GroundFriction 8 braking
-      // with SLOWVELOCITY 10 snap to zero.
+      // APawn::physWalking -> CalcVelocity, ported from repo/3d/player.js:
+      // while input is held, pull velocity toward the normalized input direction
+      // at GroundFriction 8 and add Acceleration 1175 * analog deflection, then
+      // clamp to GroundSpeed 500 / mSprintSpeed 1200. On release,
+      // ApplyVelocityBraking(dt, 8) brakes at 2*GroundFriction and snaps to zero
+      // below SLOWVELOCITY 10. (The old code only approached the target vector
+      // at rate and braked at exp(-8dt), i.e. half the engine friction, which
+      // caused the reported ice-style slide and slow reversals.)
+      const maxSpeed = (sprint ? SPRINT_SPEED : WALK_SPEED) * (mag > 0 ? mag : 1);
       if (mag > 0) {
-        const maxSpeed = (sprint ? SPRINT_SPEED : WALK_SPEED) * mag;
-        const tvx = dx * maxSpeed, tvz = dz * maxSpeed;
-        const dvx = tvx - g.vx, dvz = tvz - g.vz;
-        const dl = Math.hypot(dvx, dvz);
-        const rate = (g.vx * dx + g.vz * dz) < 0 ? REVERSE_ACCEL : GROUND_ACCEL;
-        const step = rate * dt;
-        if (dl <= step) { g.vx = tvx; g.vz = tvz; }
-        else { g.vx += dvx / dl * step; g.vz += dvz / dl * step; }
+        const size = Math.hypot(g.vx, g.vz);
+        g.vx -= (g.vx - dx * size) * dt * GROUND_FRICTION;
+        g.vz -= (g.vz - dz * size) * dt * GROUND_FRICTION;
+        g.vx += dx * GROUND_ACCEL * mag * dt;
+        g.vz += dz * GROUND_ACCEL * mag * dt;
       } else {
-        const decay = Math.exp(-GROUND_FRICTION * dt);
-        g.vx *= decay; g.vz *= decay;
-        if (Math.hypot(g.vx, g.vz) < SLOW_VELOCITY) { g.vx = 0; g.vz = 0; }
+        const b = brakeGroundVelocity(g.vx, g.vz, dt);
+        g.vx = b[0]; g.vz = b[1];
+      }
+      const speed = Math.hypot(g.vx, g.vz);
+      if (speed > maxSpeed) {
+        g.vx *= maxSpeed / speed;
+        g.vz *= maxSpeed / speed;
       }
     } else if (mag > 0) {
       // APawn::physFalling TickAirControl: AirControl 0.4 * AccelRate 1175 = 470,
@@ -2236,6 +2277,22 @@ function eyeFor(yaw, pitch, dist, target) {
   const fx = Math.sin(yaw) * cp, fy = sp, fz = Math.cos(yaw) * cp;
   return { eye: [target[0] - fx * dist, target[1] - fy * dist, target[2] - fz * dist], target: target.slice() };
 }
+// Base engine camera drives a horizontal FOV (GGCameraModeOrbital DefaultFOV 70);
+// UE3 converts it to the vertical FOV of the current aspect (old port renderer
+// resize(): vfov = 2*atan(tan(hfov/2)/aspect)). Match the canvas backing store
+// to the CSS viewport so portrait/phone layouts are not CSS-stretched.
+function resizeViewport() {
+  const cw = Math.max(1, Math.round(canvas.clientWidth || window.innerWidth || 1280));
+  const ch = Math.max(1, Math.round(canvas.clientHeight || window.innerHeight || 720));
+  if (canvas.width !== cw || canvas.height !== ch) {
+    canvas.width = cw;
+    canvas.height = ch;
+  }
+  state.aspect = cw / ch;
+  state.vfov = 2 * Math.atan(Math.tan(state.hfov / 2) / state.aspect);
+  return { width: cw, height: ch, aspect: state.aspect, vfovDeg: state.vfov * 180 / Math.PI };
+}
+
 function computeViews() {
   const views = {};
   const spawnPad = padGridKey.get('2,6');
@@ -2280,6 +2337,127 @@ function setView(name) {
   return !!state.viewOverride || name === 'spawn';
 }
 
+// ---------- authentic orbital camera boom clip / goat standoff ----------
+// Base game: repo/3d/player-collision.js WorldCollision.clipCamera(target, desired,
+// probeRadius 8) marches a probe sphere along the boom in 16-unit steps against the
+// level collision bodies and stops at the last clear sample. Ported to collision.bin
+// (cooked BodySetup OBBs + brush floor tris) and extended with a goat-body ellipsoid
+// standoff so the wheel zoom (authored range 20..1500) cannot place the eye inside the
+// goat mesh while the requested zoom distance stays at the base-game value.
+const CAM_PROBE_R = 8, CAM_CLIP_STEP = 16, CAM_STANDOFF_LEN = 220;
+function pointTriDist2(px, py, pz, t) {
+  const ax = t[0], ay = t[1], az = t[2];
+  const abx = t[3]-ax, aby = t[4]-ay, abz = t[5]-az;
+  const acx = t[6]-ax, acy = t[7]-ay, acz = t[8]-az;
+  const apx = px-ax, apy = py-ay, apz = pz-az;
+  const d1 = abx*apx + aby*apy + abz*apz;
+  const d2 = acx*apx + acy*apy + acz*apz;
+  if (d1 <= 0 && d2 <= 0) return apx*apx + apy*apy + apz*apz;
+  const bpx = px - (ax + abx), bpy = py - (ay + aby), bpz = pz - (az + abz);
+  const d3 = abx*bpx + aby*bpy + abz*bpz;
+  const d4 = acx*bpx + acy*bpy + acz*bpz;
+  if (d3 >= 0 && d4 <= d3) return bpx*bpx + bpy*bpy + bpz*bpz;
+  const vc = d1*d4 - d3*d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+    const v = d1 / (d1 - d3);
+    const qx = apx - v*abx, qy = apy - v*aby, qz = apz - v*abz;
+    return qx*qx + qy*qy + qz*qz;
+  }
+  const cpx = px - (ax + acx), cpy = py - (ay + acy), cpz = pz - (az + acz);
+  const d5 = abx*cpx + aby*cpy + abz*cpz;
+  const d6 = acx*cpx + acy*cpy + acz*cpz;
+  if (d6 >= 0 && d5 <= d6) return cpx*cpx + cpy*cpy + cpz*cpz;
+  const vb = d5*d2 - d1*d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+    const w = d2 / (d2 - d6);
+    const qx = apx - w*acx, qy = apy - w*acy, qz = apz - w*acz;
+    return qx*qx + qy*qy + qz*qz;
+  }
+  const va = d3*d6 - d5*d4;
+  if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+    const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+    const qx = bpx - w*(acx - abx), qy = bpy - w*(acy - aby), qz = bpz - w*(acz - abz);
+    return qx*qx + qy*qy + qz*qz;
+  }
+  const denom = 1 / (va + vb + vc);
+  const v = vb * denom, w = vc * denom;
+  const qx = apx - v*abx - w*acx, qy = apy - v*aby - w*acy, qz = apz - v*abz - w*acz;
+  return qx*qx + qy*qy + qz*qz;
+}
+const _camTri = new Float32Array(9);
+function cameraSphereBlocked(px, py, pz, r = CAM_PROBE_R) {
+  const c = state.collision;
+  if (!c) return false;
+  const r2 = r * r;
+  const boxes = c.boxes;
+  for (let i = 0; i < boxes.length; i++) {
+    const o = boxes[i];
+    if (py + r <= o.y0 || py - r >= o.y1) continue;
+    const dx = px - o.cx, dz = pz - o.cz;
+    const u = dx * o.axx + dz * o.axz, v = dx * o.bxx + dz * o.bxz;
+    const cu = u < -o.hx ? -o.hx : (u > o.hx ? o.hx : u);
+    const cv = v < -o.hz ? -o.hz : (v > o.hz ? o.hz : v);
+    const du = u - cu, dv = v - cv;
+    const dy = py < o.y0 ? o.y0 - py : (py > o.y1 ? py - o.y1 : 0);
+    if (du*du + dv*dv + dy*dy < r2) return true;
+  }
+  const tris = c.tris, tb = c.triBounds;
+  for (let t = 0, o = 0; t < tris.length; t += 9, o += 6) {
+    if (px + r <= tb[o] || px - r >= tb[o+3] || py + r <= tb[o+1] || py - r >= tb[o+4] || pz + r <= tb[o+2] || pz - r >= tb[o+5]) continue;
+    _camTri[0]=tris[t]; _camTri[1]=tris[t+1]; _camTri[2]=tris[t+2];
+    _camTri[3]=tris[t+3]; _camTri[4]=tris[t+4]; _camTri[5]=tris[t+5];
+    _camTri[6]=tris[t+6]; _camTri[7]=tris[t+7]; _camTri[8]=tris[t+8];
+    if (pointTriDist2(px, py, pz, _camTri) < r2) return true;
+  }
+  return false;
+}
+// Goat body ellipsoid in app space (goat root sits at groundY+g.y; model center +48.5,
+// ~1.05 scale UE3 mesh). Half axes: forward 96, vertical 74, lateral 56 incl. probe margin.
+function goatEllipsoidNorm(px, py, pz, g, baseY) {
+  const fx = Math.sin(g.yaw), fz = Math.cos(g.yaw);
+  const dx = px - g.x, dz = pz - g.z;
+  const lf = dx * fx + dz * fz, lr = -dx * fz + dz * fx;
+  const ly = py - (baseY + 62);
+  return Math.sqrt((lf / 96) ** 2 + (ly / 74) ** 2 + (lr / 56) ** 2);
+}
+function clipOrbitalBoom(target, dirx, diry, dirz, reqDist, g, baseY) {
+  const maxLen = Math.max(reqDist, CAM_STANDOFF_LEN);
+  let worldClear = maxLen;
+  let clippedWorld = false;
+  if (state.collision) {
+    const steps = Math.max(1, Math.ceil(maxLen / CAM_CLIP_STEP));
+    let clear = 0;
+    for (let s = 1; s <= steps; s++) {
+      const d = maxLen * s / steps;
+      if (cameraSphereBlocked(target[0] + dirx * d, target[1] + diry * d, target[2] + dirz * d, CAM_PROBE_R)) {
+        clippedWorld = true;
+        break;
+      }
+      clear = d;
+    }
+    worldClear = clear;
+  }
+  // Minimum distance along this boom ray that clears the goat body ellipsoid.
+  let minGoat = 0;
+  if (goatEllipsoidNorm(target[0], target[1], target[2], g, baseY) < 1) {
+    const cap = 320;
+    for (let d = 2; d <= cap; d += 2) {
+      if (goatEllipsoidNorm(target[0] + dirx * d, target[1] + diry * d, target[2] + dirz * d, g, baseY) >= 1) { minGoat = d; break; }
+      minGoat = cap;
+    }
+  }
+  const want = Math.max(reqDist, minGoat);
+  const effective = Math.min(worldClear, want);
+  return {
+    dist: effective,
+    clippedWorld: clippedWorld && worldClear < want - 0.01,
+    clippedGoat: minGoat > reqDist + 0.01 && effective >= minGoat - 0.01,
+    goatStandoff: minGoat,
+    worldClear,
+    requested: reqDist,
+  };
+}
+
 // ---------- render loop ----------
 const camTarget = [0, 0, 0];
 const camEye = [0, 0, 0];
@@ -2310,11 +2488,13 @@ function renderFrame(dt) {
     camTarget[0] = g.x; camTarget[1] = groundY + g.y + state.camTargetYOff; camTarget[2] = g.z;
     const cp = Math.cos(state.camPitch), sp = Math.sin(state.camPitch);
     const fx = Math.sin(state.camYaw) * cp, fy = sp, fz = Math.cos(state.camYaw) * cp;
-    camEye[0] = camTarget[0] - fx * state.camDist;
-    camEye[1] = camTarget[1] - fy * state.camDist;
-    camEye[2] = camTarget[2] - fz * state.camDist;
-    // Camera boom floor clip: base game clips the boom with an 8-unit probe; keep
-    // the orbital camera above the GoatPad deck when pitching up from below.
+    const clip = clipOrbitalBoom(camTarget, -fx, -fy, -fz, state.camDist, g, groundY + g.y);
+    state.lastCameraClip = clip;
+    camEye[0] = camTarget[0] - fx * clip.dist;
+    camEye[1] = camTarget[1] - fy * clip.dist;
+    camEye[2] = camTarget[2] - fz * clip.dist;
+    // Camera boom floor clip: keep the orbital camera above the GoatPad deck when
+    // pitching up from below (base game clips the boom with an 8-unit probe).
     const minEyeY = groundY + 8;
     if (camEye[1] < minEyeY) {
       const denom = camTarget[1] - camEye[1];
@@ -2595,8 +2775,8 @@ async function init() {
   state.camPitch = -15.875 * Math.PI / 180;
   state.camDist = 495;
   state.camTargetYOff = 45;
-  const hfov = (cam.hfovDeg ?? 70) * Math.PI / 180;
-  state.vfov = 2 * Math.atan(Math.tan(hfov / 2) * 720 / 1280);
+  state.hfov = (cam.hfovDeg ?? 70) * Math.PI / 180;
+  resizeViewport();
   state.goat.x = scene.header.spawn ? scene.header.spawn[0] : 14321.0859375;
   state.goat.z = scene.header.spawn ? scene.header.spawn[1] : 15374.7109375;
   state.spawnX = state.goat.x; state.spawnZ = state.goat.z;
@@ -2632,10 +2812,35 @@ async function init() {
     pitchDeg: state.camPitch * 180 / Math.PI,
     dist: state.camDist, targetYOff: state.camTargetYOff,
     vfovDeg: state.vfov * 180 / Math.PI,
-    hfovDeg: 2 * Math.atan(Math.tan(state.vfov / 2) * 1280 / 720) * 180 / Math.PI,
+    hfovDeg: 2 * Math.atan(Math.tan(state.vfov / 2) * state.aspect) * 180 / Math.PI,
+    aspect: state.aspect,
+    canvas: { width: canvas.width, height: canvas.height, clientWidth: canvas.clientWidth, clientHeight: canvas.clientHeight },
     eye: state.lastCamera ? state.lastCamera.eye : null,
     target: state.lastCamera ? state.lastCamera.target : null,
+    clip: state.lastCameraClip ? { ...state.lastCameraClip, effectiveDist: state.lastCameraClip.dist } : null,
+    eyeDist: state.lastCamera ? Math.hypot(
+      state.lastCamera.eye[0] - state.lastCamera.target[0],
+      state.lastCamera.eye[1] - state.lastCamera.target[1],
+      state.lastCamera.eye[2] - state.lastCamera.target[2]) : null,
+    eyeInsideGoat: state.lastCamera ? goatEllipsoidNorm(
+      state.lastCamera.eye[0], state.lastCamera.eye[1], state.lastCamera.eye[2],
+      state.goat, state.groundY + state.goat.y) < 1 : false,
+    eyeBlocked: state.lastCamera ? cameraSphereBlocked(
+      state.lastCamera.eye[0], state.lastCamera.eye[1], state.lastCamera.eye[2], 4) : false,
   });
+  window.__cameraClipProbe = (x, y, z, r = 4) => cameraSphereBlocked(x, y, z, r);
+  window.__goatEllipsoidNorm = (x, y, z) => goatEllipsoidNorm(x, y, z, state.goat, state.groundY + state.goat.y);
+  window.__projectPoint = (x, y, z) => {
+    if (!viewProj) return null;
+    const cx = viewProj[0]*x + viewProj[4]*y + viewProj[8]*z + viewProj[12];
+    const cy = viewProj[1]*x + viewProj[5]*y + viewProj[9]*z + viewProj[13];
+    const cw = viewProj[3]*x + viewProj[7]*y + viewProj[11]*z + viewProj[15];
+    if (cw <= 1e-6) return null;
+    const nx = cx / cw, ny = cy / cw;
+    const rect = canvas.getBoundingClientRect();
+    return { nx, ny, px: (nx * 0.5 + 0.5) * rect.width, py: (1 - (ny * 0.5 + 0.5)) * rect.height,
+      rectW: rect.width, rectH: rect.height, canvasW: canvas.width, canvasH: canvas.height };
+  };
   window.__props = () => physicsProps.map(p => ({ x: p.x, y: p.y, z: p.z, r: p.r, ang: p.ang, hasTex: !!p.tex, mesh: Object.keys(scene.meshes).find(k => scene.meshes[k] === p.mesh) }));
   window.__setView = setView;
   window.__collisionInfo = () => ({
@@ -2712,7 +2917,7 @@ async function init() {
       thermosStep: state.thermosStep, cycle: state.thermosCycle, beats: state.beats,
       transportLog: state.transportLog.slice(-16), activeColumns: cols,
       audioStep: a.step !== undefined ? a.step : null, audioCycle: a.cycle || 0,
-      columnScheduled: a.columnScheduled || 0, columnSkipped: a.columnSkipped || 0,
+      columnScheduled: a.columnScheduled || 0, columnSkipped: a.columnSkipped || 0, columnPending: a.columnPending || 0,
       columnLog: (a.columnLog || []).slice(-24), selectionLog: (a.selectionLog || []).slice(-12),
       scheduled: a.scheduled || 0, buffers: a.buffers ? a.buffers.size : 0,
     };
@@ -2780,6 +2985,7 @@ async function init() {
   window.__debugGL = () => ({ bonesLoc0: gl.getUniformLocation(dancerProg,'uBones[0]'), bonesLocBase: gl.getUniformLocation(dancerProg,'uBones'), bonesLoc42: gl.getUniformLocation(dancerProg,'uBones[42]'), storedNull: U.dancer.bones===null, err: gl.getError(), dancerTex: !!(dancer && dancer.tex), vao: !!(dancer && dancer.vao), count: dancer && dancer.count });
   state.inputLog = [];
   setupTouchControls();
+  window.addEventListener('resize', resizeViewport);
   lastTime = performance.now();
   requestAnimationFrame(animate);
   window.dispatchEvent(new CustomEvent('launchpad-ready'));
