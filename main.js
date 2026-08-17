@@ -464,6 +464,8 @@ const state = {
   lastLanding: null,
   jumpEvents: [],
   fallTransitions: [],
+  pawnTime: 0, triedPerfectLanding: false, triedJumpTime: -100,
+  impactEvents: [],
   camYaw: 28.30078125 * Math.PI / 180,
   camPitch: -15.875 * Math.PI / 180,
   camDist: 495,
@@ -501,6 +503,7 @@ let goatModel = null;
 let staticDraws = [];
 let ledOverlayDraws = [];
 let audioFetcherStarted = false;
+let offlineDecodeCtx = null;
 let dancer = null;
 let goatRig = null;
 let physicsProps = [];
@@ -644,8 +647,10 @@ function buildStaticDraws(scene) {
   const LED_Z = [19214.7, 18578.8, 17931.0, 17292.6, 16654.2, 16015.9, 15372.8, 14729.7];
   const texByName = textures.byName || {};
   const buckets = new Map();
-  for (const a of scene.header.actors) {
+  for (let actorIdx = 0; actorIdx < scene.header.actors.length; actorIdx++) {
+    const a = scene.header.actors[actorIdx];
     if (a.mesh === 'CasualMan_01_Skeletal') continue;
+    if (state.authenticPropActorIdx && state.authenticPropActorIdx.has(actorIdx)) continue;
     const mesh = scene.meshes[a.mesh];
     if (!mesh) continue;
     const M = a.model;
@@ -808,13 +813,27 @@ function ensureAudio() {
   schedulerTick();
   return ctx;
 }
+function decodeContext() {
+  const a = state.audio;
+  if (a.ctx) return a.ctx;
+  // Cold-load default-cue decoding runs before the user gesture that is allowed
+  // to create/unlock the live AudioContext. An OfflineAudioContext can decode
+  // the authentic OGG immediately; AudioBuffers are context-independent and are
+  // reused by the live context once the first real gesture resumes audio.
+  if (!offlineDecodeCtx) {
+    const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (OC) offlineDecodeCtx = new OC(1, 1, 48000);
+  }
+  return offlineDecodeCtx;
+}
 function loadPadBuffer(p) {
   const a = state.audio;
-  if (!a.ctx || a.buffers.has(p.audioKey) || a.loading.has(p.audioKey)) return Promise.resolve();
+  const decCtx = decodeContext();
+  if (!decCtx || a.buffers.has(p.audioKey) || a.loading.has(p.audioKey)) return Promise.resolve();
   a.loading.add(p.audioKey);
   return fetch(`assets/audio/${p.audioKey}.ogg`)
     .then(r => { if (!r.ok) throw new Error('audio ' + r.status); return r.arrayBuffer(); })
-    .then(buf => a.ctx.decodeAudioData(buf))
+    .then(buf => decCtx.decodeAudioData(buf))
     .then(decoded => { a.buffers.set(p.audioKey, decoded); })
     .catch(err => { console.warn('audio load failed', p.audioKey, err); })
     .finally(() => a.loading.delete(p.audioKey));
@@ -1066,7 +1085,9 @@ function buildRagdollCollision() {
     const px = -center.x, py = center.y, pz = center.z;
     let count = 0;
     const cap = sink.capacity !== undefined ? sink.capacity : sink.slots.length;
-    for (let ti = 0, bi = 0, ni = 0; ti < tris.length; ti += 9, bi += 6, ni += 3) {
+    const cand = collectTrisInBox(px - radius, pz - radius, px + radius, pz + radius);
+    for (let ck = 0; ck < cand.length; ck++) {
+      const ti = cand[ck] * 9, bi = cand[ck] * 6, ni = cand[ck] * 3;
       if (count >= cap) break;
       const Nx = triN[ni], Ny = triN[ni+1], Nz = triN[ni+2];
       // conservative slab test along N plus AABB
@@ -1301,6 +1322,28 @@ function applyRagdollPose() {
 }
 const _ragTmpM = new Float32Array(16);
 
+function startRagdollFromVelocity(velUE, reason, extra) {
+  const g = state.goat, ctl = state.ragdollCtl;
+  if (!ctl || ctl.state !== 'off' || ctl.allowRagdollIn > 0) return false;
+  // refresh proxy bone world matrices from the animated pose before creation
+  syncRagdollProxiesFromRig();
+  // PlayerStartRagdoll -> SetRagdoll(true): inherits pawn velocity, no invented kick.
+  // app velocity -> UE [X,Y,Z] = [-vx, -vz, vy]
+  const ok = ctl.toggle(velUE);
+  if (!ok) return false;
+  state.ragdoll = true;
+  state.ragdollAccum = 0;
+  const rb0 = ctl.rootBody();
+  if (rb0) state.ragdollMountOff = (state.groundY + g.y + 48.5) - rb0.position.y;
+  g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
+  const ev = { t: +performance.now().toFixed(1), type: 'start', reason, velUE: velUE.map(v => +v.toFixed(1)), ...(extra || {}) };
+  state.ragdollEvents.push(ev);
+  if (state.ragdollEvents.length > 32) state.ragdollEvents.shift();
+  const rb = document.getElementById('ragdollButton');
+  if (rb) rb.setAttribute('aria-pressed', 'true');
+  return true;
+}
+
 function toggleRagdoll() {
   const g = state.goat;
   const ctl = state.ragdollCtl;
@@ -1311,24 +1354,9 @@ function toggleRagdoll() {
       state.ragdollStart = { x: g.x, z: g.z };
       state.goatDisplacement = 0;
     }
-    // refresh proxy bone world matrices from the animated pose before creation
-    syncRagdollProxiesFromRig();
-    // PlayerStartRagdoll -> SetRagdoll(true): inherits pawn velocity, no invented kick.
-    // app velocity -> UE [X,Y,Z] = [-vx, -vz, vy]
     const velUE = [-(g.vx || 0), -(g.vz || 0), g.vy || 0];
-    const ok = ctl.toggle(velUE);
-    if (ok) {
-      state.ragdoll = true;
-      state.ragdollAccum = 0;
-      const rb0 = ctl.rootBody();
-      if (rb0) state.ragdollMountOff = (state.groundY + g.y + 48.5) - rb0.position.y;
-      g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
-      state.ragdollEvents.push({ t: +performance.now().toFixed(1), type: 'start', velUE: velUE.map(v => +v.toFixed(1)) });
-      if (state.ragdollEvents.length > 32) state.ragdollEvents.shift();
-      state.inputEvents.push({ type: 'ragdoll', t: performance.now() });
-      const rb = document.getElementById('ragdollButton');
-      if (rb) rb.setAttribute('aria-pressed', 'true');
-    }
+    const ok = startRagdollFromVelocity(velUE, 'manual');
+    if (ok) state.inputEvents.push({ type: 'ragdoll', t: performance.now() });
   } else {
     // GGPlayerInputGame.ToggleRagdoll while ragdolled = one gated StandUp attempt
     const stood = ctl.requestStandUp();
@@ -1344,7 +1372,8 @@ window.addEventListener('keydown', (e) => {
       state.ragdollCtl.requestStandUpAttempt();
       state.inputEvents.push({ type: 'ragdoll-jump-attempt', active: state.ragdollCtl.active, t: performance.now() });
     } else {
-      state.jumpQueued = true;
+      recordPerfectLandingAttempt(state.goat);
+      if (state.goat.grounded && state.goat.y <= 0.01) state.jumpQueued = true;
     }
   }
   state.keyDown.add(e.code);
@@ -1469,7 +1498,10 @@ function setupTouchControls() {
       e.preventDefault();
       ensureAudio();
       state.keyDown.add('Space');
-      state.jumpQueued = true;
+      if (!(state.ragdollCtl && state.ragdollCtl.active)) {
+        recordPerfectLandingAttempt(state.goat);
+        if (state.goat.grounded && state.goat.y <= 0.01) state.jumpQueued = true;
+      }
       jump.classList.add('held');
       state.inputEvents.push({ type: 'touch-jump', t: performance.now() });
       try { jump.setPointerCapture?.(e.pointerId); } catch {}
@@ -1561,32 +1593,92 @@ function parseCollision(ab) {
       y0: dv.getFloat32(o + 32, true), y1: dv.getFloat32(o + 36, true),
     });
   }
-  // Per-triangle bounds so camera boom sphere tests reject distant triangles cheaply.
+  // Per-triangle bounds + unit normals for support, pawn blocking, camera
+  // collision and ragdoll sphere contacts, plus an XZ spatial grid (512-unit
+  // cells) so each query only visits nearby map triangles.
   const triBounds = new Float32Array(nTris * 6);
+  const triNormals = new Float32Array(nTris * 3);
+  const CELL = 512, cells = new Map(), largeTris = [];
   for (let t = 0, o = 0; t < nTris * 9; t += 9, o += 6) {
     const ax = tris[t], ay = tris[t+1], az = tris[t+2];
     const bx = tris[t+3], by = tris[t+4], bz = tris[t+5];
     const cx = tris[t+6], cy = tris[t+7], cz = tris[t+8];
-    triBounds[o] = Math.min(ax, bx, cx); triBounds[o+1] = Math.min(ay, by, cy); triBounds[o+2] = Math.min(az, bz, cz);
-    triBounds[o+3] = Math.max(ax, bx, cx); triBounds[o+4] = Math.max(ay, by, cy); triBounds[o+5] = Math.max(az, bz, cz);
+    const mnx = Math.min(ax, bx, cx), mxx = Math.max(ax, bx, cx);
+    const mny = Math.min(ay, by, cy), mxy = Math.max(ay, by, cy);
+    const mnz = Math.min(az, bz, cz), mxz = Math.max(az, bz, cz);
+    triBounds[o] = mnx; triBounds[o+1] = mny; triBounds[o+2] = mnz;
+    triBounds[o+3] = mxx; triBounds[o+4] = mxy; triBounds[o+5] = mxz;
+    const e1x = bx-ax, e1y = by-ay, e1z = bz-az, e2x = cx-ax, e2y = cy-ay, e2z = cz-az;
+    let nx = e1y*e2z - e1z*e2y, ny = e1z*e2x - e1x*e2z, nz = e1x*e2y - e1y*e2x;
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    const ti = t / 9;
+    triNormals[ti*3] = nx / nl; triNormals[ti*3+1] = ny / nl; triNormals[ti*3+2] = nz / nl;
+    const ix0 = Math.floor(mnx / CELL), ix1 = Math.floor(mxx / CELL);
+    const iz0 = Math.floor(mnz / CELL), iz1 = Math.floor(mxz / CELL);
+    if ((ix1 - ix0 + 1) * (iz1 - iz0 + 1) > 4096) { largeTris.push(ti); continue; }
+    for (let ix = ix0; ix <= ix1; ix++) for (let iz = iz0; iz <= iz1; iz++) {
+      const key = (ix + 32768) * 65536 + (iz + 32768);
+      let arr = cells.get(key);
+      if (!arr) { arr = []; cells.set(key, arr); }
+      arr.push(ti);
+    }
   }
-  return { tris, boxes, nTris, nBoxes, triBounds };
+  let nWallTris = 0;
+  for (let ti = 0; ti < nTris; ti++) if (Math.abs(triNormals[ti*3+1]) < 0.6) nWallTris++;
+  return { tris, boxes, nTris, nBoxes, nWallTris, triBounds, triNormals, grid: { CELL, cells, largeTris },
+    candList: [], candStamp: new Int32Array(nTris), queryId: 0 };
 }
-// Highest walkable surface at (x,z) not above maxTop; brush deck/ramp triangles
-// plus tops of cooked OBBs (room floor slab, props the goat can step onto).
+// Collect triangle indices whose grid cells overlap the XZ box. Results are
+// deduplicated per query in c.candList (valid until the next call).
+function collectTrisInBox(x0, z0, x1, z1) {
+  const c = state.collision;
+  const list = c.candList;
+  list.length = 0;
+  if (!c.grid) {
+    for (let ti = 0; ti < c.nTris; ti++) list.push(ti);
+    return list;
+  }
+  const q = ++c.queryId, stamp = c.candStamp;
+  const g = c.grid, CELL = g.CELL;
+  const ix0 = Math.floor(x0 / CELL), ix1 = Math.floor(x1 / CELL);
+  const iz0 = Math.floor(z0 / CELL), iz1 = Math.floor(z1 / CELL);
+  for (let ix = ix0; ix <= ix1; ix++) for (let iz = iz0; iz <= iz1; iz++) {
+    const arr = g.cells.get((ix + 32768) * 65536 + (iz + 32768));
+    if (!arr) continue;
+    for (let k = 0; k < arr.length; k++) {
+      const ti = arr[k];
+      if (stamp[ti] !== q) { stamp[ti] = q; list.push(ti); }
+    }
+  }
+  for (let k = 0; k < g.largeTris.length; k++) {
+    const ti = g.largeTris[k];
+    if (stamp[ti] !== q) { stamp[ti] = q; list.push(ti); }
+  }
+  return list;
+}
+// Highest walkable surface at (x,z) not above maxTop: all collision triangles
+// (brushes + bodyless render fallback) plus tops of cooked OBBs.
 function querySupport(x, z, maxTop, radius = 18) {
   const c = state.collision;
   if (!c) return null;
   let best = -Infinity;
-  const tris = c.tris;
-  for (let i = 0; i < tris.length; i += 9) {
-    const ax = tris[i], ay = tris[i+1], az = tris[i+2];
-    const bx = tris[i+3], by = tris[i+4], bz = tris[i+5];
-    const cx = tris[i+6], cy = tris[i+7], cz = tris[i+8];
+  const tris = c.tris, nrm = c.triNormals, tb = c.triBounds;
+  const list = collectTrisInBox(x - radius, z - radius, x + radius, z + radius);
+  for (let k = 0; k < list.length; k++) {
+    const ti = list[k];
+    // walkable floor/ramp: up-facing enough (base WalkableFloorZ 0.6; allow
+    // ramps/uneven props down to |ny| 0.5, ignore vertical walls/grass blades)
+    if (Math.abs(nrm[ti*3+1]) < 0.5) continue;
+    const bi = ti * 6;
+    if (x + radius < tb[bi] || x - radius > tb[bi+3] || z + radius < tb[bi+2] || z - radius > tb[bi+5]) continue;
+    const t = ti * 9;
+    const ax = tris[t], ay = tris[t+1], az = tris[t+2];
+    const bx = tris[t+3], by = tris[t+4], bz = tris[t+5];
+    const cx = tris[t+6], cy = tris[t+7], cz = tris[t+8];
     const d = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
     if (Math.abs(d) < 1e-9) continue;
     const u = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / d;
-    const v = ((cx - ax) * (z - cz) + (ax - cx) * (x - cx)) / d;
+    const v = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / d;
     const w = 1 - u - v;
     if (u < -0.02 || v < -0.02 || w < -0.02) continue;
     const y = u * ay + v * by + w * cy;
@@ -1640,57 +1732,158 @@ function resolveWorldXZ(obj, feetY) {
       state.collisionHits++;
       pushed = true;
     }
+    // Bodyless meshes + brush walls/ramps: push the pawn circle out of any
+    // non-walkable triangle surface across the blocking vertical band.
+    const list = collectTrisInBox(x - PAWN_RADIUS, z - PAWN_RADIUS, x + PAWN_RADIUS, z + PAWN_RADIUS);
+    const tris = c.tris, nrm = c.triNormals, tb = c.triBounds;
+    for (let k = 0; k < list.length; k++) {
+      const ti = list[k];
+      const ny = Math.abs(nrm[ti*3+1]);
+      if (ny >= 0.6) continue; // walkable floor/ramp, not a wall
+      const bi = ti * 6;
+      if (x + PAWN_RADIUS < tb[bi] || x - PAWN_RADIUS > tb[bi+3] ||
+          z + PAWN_RADIUS < tb[bi+2] || z - PAWN_RADIUS > tb[bi+5] ||
+          head <= tb[bi+1] || topLimit >= tb[bi+4]) continue;
+      const t = ti * 9;
+      const ax = tris[t], az = tris[t+2];
+      const bx = tris[t+3], bz = tris[t+5];
+      const cx = tris[t+6], cz = tris[t+8];
+      // closest point on triangle in XZ (robust for vertical planes whose
+      // XZ projection is a degenerate line segment)
+      const area2 = (bx-ax)*(cz-az) - (cx-ax)*(bz-az);
+      let inside = false;
+      if (Math.abs(area2) > 1e-3) {
+        const s1 = (bx-ax)*(z-az) - (bz-az)*(x-ax);
+        const s2 = (cx-bx)*(z-bz) - (cz-bz)*(x-bx);
+        const s3 = (ax-cx)*(z-cz) - (az-cz)*(x-cx);
+        const hasNeg = s1 < 0 || s2 < 0 || s3 < 0;
+        const hasPos = s1 > 0 || s2 > 0 || s3 > 0;
+        inside = !(hasNeg && hasPos);
+      }
+      let qx = ax, qz = az;
+      if (!inside) {
+        let bestD = Infinity;
+        for (let e = 0; e < 3; e++) {
+          const ex = e === 0 ? ax : (e === 1 ? bx : cx);
+          const ez = e === 0 ? az : (e === 1 ? bz : cz);
+          const fx = e === 0 ? bx : (e === 1 ? cx : ax);
+          const fz = e === 0 ? bz : (e === 1 ? cz : az);
+          const ex2 = fx - ex, ez2 = fz - ez;
+          const el2 = ex2*ex2 + ez2*ez2;
+          let t = el2 > 1e-9 ? ((x - ex) * ex2 + (z - ez) * ez2) / el2 : 0;
+          if (t < 0) t = 0; else if (t > 1) t = 1;
+          const px2 = ex + ex2 * t, pz2 = ez + ez2 * t;
+          const dd = (x - px2) * (x - px2) + (z - pz2) * (z - pz2);
+          if (dd < bestD) { bestD = dd; qx = px2; qz = pz2; }
+        }
+      }
+      let pnx, pnz, pen;
+      if (inside) {
+        let nx = nrm[ti*3], nz = nrm[ti*3+2];
+        const nl = Math.hypot(nx, nz);
+        if (nl < 1e-4) continue;
+        nx /= nl; nz /= nl;
+        const side = (x - ax) * nx + (z - az) * nz;
+        const sgn = side >= 0 ? 1 : -1;
+        pnx = nx * sgn; pnz = nz * sgn; pen = PAWN_RADIUS;
+      } else {
+        const dx = x - qx, dz = z - qz;
+        const d2p = dx*dx + dz*dz;
+        if (d2p >= PAWN_RADIUS * PAWN_RADIUS) continue;
+        const d = Math.sqrt(d2p);
+        if (d < 1e-5) continue;
+        pnx = dx / d; pnz = dz / d; pen = PAWN_RADIUS - d;
+      }
+      x += pnx * pen; z += pnz * pen;
+      if (obj.vx !== undefined) {
+        const vn = obj.vx * pnx + obj.vz * pnz;
+        if (vn < 0) { obj.vx -= vn * pnx; obj.vz -= vn * pnz; }
+      }
+      state.collisionHits++;
+      pushed = true;
+    }
     if (!pushed) break;
   }
   obj.x = x; obj.z = z;
 }
-function initPhysicsProps() {
-  const spawn = padGridKey.get('2,6');
-  const bx = spawn ? spawn.x : 14321, bz = spawn ? spawn.z : 15374;
-  const defs = [
-    // Staged off the right side of the Launchpad board (still inside the room and visible
-    // from gameplay/overhead views) so the board face itself stays clean.
-    { mesh: 'BeachBall', texName: 'BeachBall', color: [1, 1, 1], scl: 3.2, r: 165, off: [2850, 880] },
-    { mesh: 'Thermos_02', texName: 'Chairs_Table_Stereo_Thermos_Dif_01', color: [1, 1, 1], scl: 2.4, r: 130, off: [3150, 1180] },
-    { mesh: 'papers', texName: 'PaperWhite_01', color: [1, 1, 1], scl: 3.0, r: 140, off: [2520, 600] },
-    { mesh: 'paperboxes', texName: 'PaperBoxGray_01', color: [1, 1, 1], scl: 2.2, r: 180, off: [2720, 1420] },
-  ];
-  physicsProps = defs.map((d, i) => {
+function initPhysicsProps(defs) {
+  // Dynamic bodies are the real Level_MMO_Launchpad prop actors mined by
+  // tools/build_authentic_props.py (paperboxes, papers, Thermos_02, Tools_Book_02)
+  // at their exact cooked transforms. No staged offsets/scales.
+  state.authenticPropActorIdx = new Set();
+  physicsProps = (defs || []).map((d) => {
     const mesh = scene.meshes[d.mesh];
-    let scl = d.scl;
-    if (mesh) {
-      const bb = meshBBox(mesh);
-      const maxDim = Math.max(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2], 1e-3);
-      scl = (d.r * 1.6) / maxDim;
+    if (!mesh || !d.model) return null;
+    for (let ai = 0; ai < scene.header.actors.length; ai++) {
+      const ha = scene.header.actors[ai];
+      if (ha.mesh !== d.mesh) continue;
+      let same = true;
+      for (let k = 0; k < 16; k++) {
+        if (Math.abs(ha.model[k] - d.model[k]) > 1e-3) { same = false; break; }
+      }
+      if (same) { state.authenticPropActorIdx.add(ai); break; }
     }
+    const bb = meshBBox(mesh);
+    const M = d.model;
+    let mnx = 1e9, mny = 1e9, mnz = 1e9, mxx = -1e9, mxy = -1e9, mxz = -1e9;
+    for (let ci = 0; ci < 8; ci++) {
+      const x = ci & 1 ? bb[3] : bb[0], y = ci & 2 ? bb[4] : bb[1], z = ci & 4 ? bb[5] : bb[2];
+      const wx = M[0]*x + M[4]*y + M[8]*z + M[12];
+      const wy = M[1]*x + M[5]*y + M[9]*z + M[13];
+      const wz = M[2]*x + M[6]*y + M[10]*z + M[14];
+      if (wx < mnx) mnx = wx; if (wx > mxx) mxx = wx;
+      if (wy < mny) mny = wy; if (wy > mxy) mxy = wy;
+      if (wz < mnz) mnz = wz; if (wz > mxz) mxz = wz;
+    }
+    const cx = (mnx + mxx) / 2, cy = (mny + mxy) / 2, cz = (mnz + mxz) / 2;
+    const sizeY = mxy - mny;
+    const r = Math.max(40, Math.min(2500, Math.max(mxx - mnx, mxz - mnz) * 0.42));
+    const m = d.mats || {};
+    // Keep the exact authored world transform. Only use a collision support
+    // surface as the rest floor if it is actually at this actor's base; the room
+    // floor slab is ~13k below the authored desk props.
+    const sup = querySupport(cx, cz, mny + 40, 30);
+    const nearSup = sup !== null && Math.abs(sup - mny) <= 400;
+    const restY = nearSup ? sup + sizeY / 2 : cy;
+    const tex = m.tex ? ((textures.byName || {})[m.tex] || textures[m.tex] || null) : null;
     return {
-    mesh, tex: d.texName ? ((textures.byName || {})[d.texName] || null) : null,
-    color: d.color, scl, r: d.r,
-    x: bx + d.off[0], y: 300 + i * 90, z: bz + d.off[1],
-    vx: (i % 2 ? 1 : -1) * 90, vy: 0, vz: (i % 3 - 1) * 70,
-    ang: i * 1.1, angVel: 0.6 + i * 0.25,
-  }; });
+      sourceExport: d.sourceExport, meshName: d.mesh, mesh, model: new Float32Array(M),
+      tex, color: m.color || [1, 1, 1], uvScale: m.uvs || [1, 1],
+      specColor: m.sc || [0, 0, 0], specPow: m.sp !== undefined ? m.sp : 15.0,
+      baseX: cx, baseY: cy, baseZ: cz, x: cx, y: restY, z: cz,
+      restY, r, halfH: sizeY / 2,
+      vx: 0, vy: 0, vz: 0, ang: 0, angVel: 0, awake: false,
+    };
+  }).filter(Boolean);
   state.physicsBodies = physicsProps.length;
+  state.authoredPhysicsProps = physicsProps.map(p => ({
+    sourceExport: p.sourceExport, mesh: p.meshName,
+    authoredCenter: [+p.baseX.toFixed(3), +p.baseY.toFixed(3), +p.baseZ.toFixed(3)],
+    radius: +p.r.toFixed(2), restY: +p.restY.toFixed(3), hasTexture: !!p.tex,
+  }));
 }
 function updatePhysics(dt) {
   const g = state.goat;
-  const groundY = state.groundY;
-  const floorY = 78;
-  const gx = g.x, gy = groundY + g.y + 55, gz = g.z;
+  const gx = g.x, gy = state.groundY + g.y + 55, gz = g.z;
+  const goatR = state.ragdoll ? 90 : 120;
   for (const p of physicsProps) {
-    p.vy -= 1750 * dt;
-    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
-    p.ang += p.angVel * dt;
-    if (p.y < floorY + p.r) {
-      p.y = floorY + p.r;
-      if (Math.abs(p.vy) > 120) p.vy = -p.vy * 0.42; else p.vy = 0;
-      p.vx *= 0.86; p.vz *= 0.86; p.angVel *= 0.88;
-    }
-    // goat body pushes collidable props
-    const dx = p.x - gx, dz = p.z - gz, dy = p.y - gy;
-    const rr = p.r + (state.ragdoll ? 90 : 120);
+    const dx = p.x - gx, dy = p.y - gy, dz = p.z - gz;
     const dist = Math.hypot(dx, dy, dz);
+    const rr = p.r + goatR;
+    if (dist < rr + 80) p.awake = true;
+    if (p.awake) {
+      p.vy -= 1750 * dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+      p.ang += p.angVel * dt;
+      if (p.y < p.restY) {
+        p.y = p.restY;
+        if (Math.abs(p.vy) > 120) p.vy = -p.vy * 0.42; else p.vy = 0;
+        p.vx *= 0.86; p.vz *= 0.86; p.angVel *= 0.88;
+      }
+    }
+    // goat body pushes collidable authentic props
     if (dist < rr && dist > 1e-3) {
+      p.awake = true;
       const nx = dx / dist, ny = dy / dist, nz = dz / dist;
       const push = (rr - dist) * 0.8;
       p.x += nx * push; p.z += nz * push;
@@ -1700,13 +1893,15 @@ function updatePhysics(dt) {
       p.angVel += 2.4;
     }
   }
-  // prop-prop collisions
+  // prop-prop collisions (authentic dynamic bodies only)
   for (let i = 0; i < physicsProps.length; i++) {
     for (let j = i + 1; j < physicsProps.length; j++) {
       const a = physicsProps[i], b = physicsProps[j];
+      if (!a.awake && !b.awake) continue;
       const dx = b.x - a.x, dz = b.z - a.z, dy = b.y - a.y;
       const d = Math.hypot(dx, dy, dz), rr = a.r + b.r;
       if (d < rr && d > 1e-3) {
+        a.awake = b.awake = true;
         const push = (rr - d) * 0.5, nx = dx / d, nz = dz / d;
         a.x -= nx * push; a.z -= nz * push; b.x += nx * push; b.z += nz * push;
         a.vx -= nx * 120; a.vz -= nz * 120; b.vx += nx * 120; b.vz += nz * 120;
@@ -1729,6 +1924,21 @@ const GROUND_FRICTION = 8, SLOW_VELOCITY = 10;
 // Mined player-data.json pawn.turnSpeed: 2*pi rad/s (360 deg/s). UE3 turns the
 // pawn yaw toward its desired movement direction; no single-frame snap.
 const TURN_SPEED = 6.283185307179586;
+// Mined GGGoat landing/wall impact rules (dashboard/3d/goat-ragdoll.json rules,
+// ragdoll.js canLandWithCurrentRotation/shouldRagdollOnLanding, player.js
+// recordPerfectLandingAttempt/completedPerfectLanding):
+//   ragdollLandSpeed 1780, ragdollCollisionSpeed 850, perfectLandingJumpTime 0.2 s,
+//   allowedGroundImpactUpDot 0.95, walkableFloorZ 0.6, allowRagdollDelay 0.1 s.
+// Landing: orientation fails if horizontal speed > 700 and pawn forward faces
+// > 60 deg away from the camera view (NoZDot < 0.5); else speed > 1780 ragdolls
+// unless a jump input while falling (vy < 0) occurred < 0.2 s before impact.
+const RAGDOLL_LAND_SPEED = 1780, PERFECT_LANDING_JUMP_TIME = 0.20000000298023224;
+function recordPerfectLandingAttempt(g) {
+  if (g.grounded || !(g.vy < 0)) return;
+  if (!((state.pawnTime - state.triedJumpTime) > 3 || !state.triedPerfectLanding)) return;
+  state.triedPerfectLanding = true;
+  state.triedJumpTime = state.pawnTime;
+}
 function turnGoatToward(g, targetYaw, dt) {
   let diff = targetYaw - g.yaw;
   while (diff > Math.PI) diff -= Math.PI * 2;
@@ -1778,6 +1988,7 @@ function setGoatClip(g, clip, now) {
 }
 function updateGame(dt) {
   const g = state.goat;
+  state.pawnTime += dt;
   let mx = 0, mz = 0;
   let moving = false;
   let moveSpeed = 0;
@@ -1902,15 +2113,51 @@ function updateGame(dt) {
       g.y += (vy0 + g.vy) * 0.5 * dt;
       if (g.y <= 0) {
         if (!g.grounded) {
+          // GGGoat.Landed: impact uses the pre-response velocity at contact.
+          const impactVx = g.vx || 0, impactVz = g.vz || 0, impactVy = g.vy;
+          const hSpeed = Math.hypot(impactVx, impactVz);
+          const impactSpeed = Math.hypot(hSpeed, impactVy);
+          const fwdX = Math.sin(g.yaw), fwdZ = Math.cos(g.yaw);
+          const viewX = Math.sin(state.camYaw), viewZ = Math.cos(state.camYaw);
+          const facingDot = fwdX * viewX + fwdZ * viewZ;
+          const perfectAttempt = state.triedPerfectLanding;
+          const perfect = perfectAttempt && (state.pawnTime - state.triedJumpTime) < PERFECT_LANDING_JUMP_TIME;
+          let ragdollReason = null;
+          if (hSpeed > 700 && facingDot < 0.5) ragdollReason = 'orientation';
+          else if (impactSpeed > RAGDOLL_LAND_SPEED && !perfect) ragdollReason = 'speed';
+          const ctl = state.ragdollCtl;
+          const allowed = !!(ctl && ctl.state === 'off' && ctl.allowRagdollIn <= 0);
+          if (ragdollReason && !allowed) ragdollReason = 'not-allowed';
           state.lastLanding = {
             t: +performance.now().toFixed(1),
             airTime: state.airStart != null ? +((performance.now() - state.airStart) / 1000).toFixed(3) : null,
-            impactVy: +g.vy.toFixed(1),
+            impactVy: +impactVy.toFixed(1),
+            impactSpeed: +impactSpeed.toFixed(1),
+            horizontalSpeed: +hSpeed.toFixed(1),
+            facingDot: +facingDot.toFixed(3),
+            perfectLandingAttempt: perfectAttempt,
+            perfectLanding: perfect,
+            ragdollReason: ragdollReason || null,
           };
-          state.landRemain = LAND_HOLD;
-          state.airStart = null;
+          state.impactEvents.push({ ...state.lastLanding, t: state.lastLanding.t });
+          if (state.impactEvents.length > 32) state.impactEvents.shift();
+          state.triedPerfectLanding = false;
+          if (ragdollReason === 'orientation' || ragdollReason === 'speed') {
+            const velUE = [-impactVx, -impactVz, impactVy];
+            const started = startRagdollFromVelocity(velUE, ragdollReason, {
+              impactSpeed: +impactSpeed.toFixed(1), horizontalSpeed: +hSpeed.toFixed(1), facingDot: +facingDot.toFixed(3),
+            });
+            state.lastLanding.ragdollStarted = started;
+            if (started) { state.airStart = null; }
+          }
+          if (!state.ragdoll) {
+            state.landRemain = LAND_HOLD;
+            state.airStart = null;
+          }
         }
-        g.y = 0; g.vy = 0; g.grounded = true;
+        if (!state.ragdoll || (state.ragdollCtl && !state.ragdollCtl.active)) {
+          g.y = 0; g.vy = 0; g.grounded = true;
+        }
       }
     }
   }
@@ -2320,6 +2567,9 @@ function computeViews() {
   }
   // exterior map context: looking across the extracted UE3 house facade, balcony, beech trees and sky
   views.window = { eye: [40000, 20000, 120000], target: [30000, 20000, 320000] };
+  // Authentic desk prop cluster at authored transforms (Thermos_02, Tools_Book_02,
+  // paperboxes, papers); no staged props near the board.
+  views.authentic_props = { eye: [30000, 3500, -6000], target: [25500, 300, -1800] };
   // room scale overview
   {
     let mnx = 1e9, mxx = -1e9, mnz = 1e9, mxz = -1e9;
@@ -2402,7 +2652,9 @@ function cameraSphereBlocked(px, py, pz, r = CAM_PROBE_R) {
     if (du*du + dv*dv + dy*dy < r2) return true;
   }
   const tris = c.tris, tb = c.triBounds;
-  for (let t = 0, o = 0; t < tris.length; t += 9, o += 6) {
+  const list = collectTrisInBox(px - r, pz - r, px + r, pz + r);
+  for (let k = 0; k < list.length; k++) {
+    const ti = list[k], t = ti * 9, o = ti * 6;
     if (px + r <= tb[o] || px - r >= tb[o+3] || py + r <= tb[o+1] || py - r >= tb[o+4] || pz + r <= tb[o+2] || pz - r >= tb[o+5]) continue;
     _camTri[0]=tris[t]; _camTri[1]=tris[t+1]; _camTri[2]=tris[t+2];
     _camTri[3]=tris[t+3]; _camTri[4]=tris[t+4]; _camTri[5]=tris[t+5];
@@ -2566,27 +2818,31 @@ function renderFrame(dt) {
     }
   }
 
-  // Physics props from extracted UE3 meshes (4 rigid bodies, collide with floor/goat/each other)
+  // Authentic dynamic props: real Level_MMO_Launchpad actors at authored transforms
+  // (excluded from merged static draws so they can be pushed by the goat).
   gl.useProgram(basicProg);
   gl.uniform3fv(U.basic.specColor, [0, 0, 0]); gl.uniform1f(U.basic.specPow, 15.0);
   gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
   gl.uniform1f(U.basic.alphaTest, 0.0);
-  gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
   gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
   gl.uniform3fv(U.basic.light, lightDir);
   gl.uniform1i(U.basic.tex, 0);
   gl.activeTexture(gl.TEXTURE0);
   for (const p of physicsProps) {
     if (!p.mesh) continue;
-    mat4Translate(p.x, p.y, p.z, _gTrans);
+    // T(center+delta) * RY(ang) * T(-baseCenter) * authoredModel
+    mat4Translate(-p.baseX, -p.baseY, -p.baseZ, _gScale);
+    mat4Multiply(_gScale, p.model, _gModel);
     mat4RotateY(p.ang, _gRot);
-    mat4Scale(p.scl, p.scl, p.scl, _gScale);
-    mat4Multiply(_gRot, _gScale, _gR2);
+    mat4Multiply(_gRot, _gModel, _gR2);
+    mat4Translate(p.x, p.y, p.z, _gTrans);
     mat4Multiply(_gTrans, _gR2, _gOut);
     gl.uniformMatrix4fv(U.basic.model, false, _gOut);
     gl.uniform3fv(U.basic.color, p.color);
-    gl.uniform1f(U.basic.shade, 0.55);
-    gl.uniform2f(U.basic.uvScale, 1, 1);
+    gl.uniform1f(U.basic.shade, 0.25);
+    gl.uniform2f(U.basic.uvScale, p.uvScale[0], p.uvScale[1]);
+    gl.uniform3fv(U.basic.specColor, p.specColor || [0, 0, 0]);
+    gl.uniform1f(U.basic.specPow, p.specPow || 15.0);
     const sub = p.mesh.subs[0];
     if (sub) {
       if (p.tex) { gl.bindTexture(gl.TEXTURE_2D, p.tex); gl.uniform1f(U.basic.useTex, 1.0); }
@@ -2711,12 +2967,13 @@ function animate(now) {
 }
 
 async function init() {
-  const [ab, dancerData, goatRigData, colAb, ragdollData] = await Promise.all([
+  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData] = await Promise.all([
     fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
     fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
     fetch('assets/goat_rig.json').then(r => { if (!r.ok) throw new Error('goat_rig.json ' + r.status); return r.json(); }),
     fetch('assets/collision.bin').then(r => { if (!r.ok) throw new Error('collision.bin ' + r.status); return r.arrayBuffer(); }),
     fetch('assets/goat_ragdoll.json').then(r => { if (!r.ok) throw new Error('goat_ragdoll.json ' + r.status); return r.json(); }),
+    fetch('assets/authentic_props.json').then(r => { if (!r.ok) throw new Error('authentic_props.json ' + r.status); return r.json(); }),
   ]);
   scene = parseScene(ab);
   state.collision = parseCollision(colAb);
@@ -2749,6 +3006,9 @@ async function init() {
   ]);
   textures.lm_avg = lmAtlases[0];
   textures.lm_dir = lmAtlases[1];
+  // Real authored prop actors become the dynamic physics bodies before merged
+  // static draws are built, so their static copies are excluded (no duplicates).
+  initPhysicsProps(authPropData);
   // Keep vertex buffers and index buffers around for the instanced pad VAOs.
   setupMeshBufferRefs();
   buildPadBatches();
@@ -2792,6 +3052,14 @@ async function init() {
     state.padActivations++;
   }
   state.goat.onPad = '2,6';
+  // The cooked PlayerStart spawn pad is the default selection and must be the
+  // first sound of a fresh session. Decode its authentic cue during cold load so
+  // the first column step after the user's audio-unlock gesture has the buffer
+  // ready (no fetch/decode race, pending-decode gap, or filler tone).
+  for (const idx of state.active) {
+    const p = padList[idx];
+    if (p) loadPadBuffer(p);
+  }
   const q = new URLSearchParams(location.search);
   if (q.has('yaw')) state.camYaw = parseFloat(q.get('yaw')) * Math.PI / 180;
   if (q.has('pitch')) state.camPitch = parseFloat(q.get('pitch')) * Math.PI / 180;
@@ -2799,7 +3067,6 @@ async function init() {
   state.goat.yaw = state.camYaw;
   buildRagdoll(ragdollData);
   setupTriggerKeys();
-  initPhysicsProps();
   computeViews();
   updateLitInstances();
 
@@ -2841,16 +3108,36 @@ async function init() {
     return { nx, ny, px: (nx * 0.5 + 0.5) * rect.width, py: (1 - (ny * 0.5 + 0.5)) * rect.height,
       rectW: rect.width, rectH: rect.height, canvasW: canvas.width, canvasH: canvas.height };
   };
-  window.__props = () => physicsProps.map(p => ({ x: p.x, y: p.y, z: p.z, r: p.r, ang: p.ang, hasTex: !!p.tex, mesh: Object.keys(scene.meshes).find(k => scene.meshes[k] === p.mesh) }));
+  window.__props = () => physicsProps.map(p => ({
+    sourceExport: p.sourceExport, mesh: p.meshName,
+    authoredCenter: [p.baseX, p.baseY, p.baseZ],
+    x: p.x, y: p.y, z: p.z, r: p.r, ang: p.ang, awake: p.awake,
+    hasTex: !!p.tex, meshKey: Object.keys(scene.meshes).find(k => scene.meshes[k] === p.mesh),
+  }));
   window.__setView = setView;
   window.__collisionInfo = () => ({
     boxes: state.collision ? state.collision.nBoxes : 0,
     groundTris: state.collision ? state.collision.nTris : 0,
+    wallTris: state.collision ? state.collision.nWallTris : 0,
+    gridCells: state.collision && state.collision.grid ? state.collision.grid.cells.size : 0,
+    largeTris: state.collision && state.collision.grid ? state.collision.grid.largeTris.length : 0,
     x: state.goat.x, z: state.goat.z, y: state.goat.y,
     supportTop: state.supportTop, groundY: state.groundY,
     grounded: state.goat.grounded, hits: state.collisionHits,
     velocity: [state.goat.vx || 0, state.goat.vy || 0, state.goat.vz || 0],
   });
+  window.__teleportGoat = (x, z, maxTop = 1e6) => {
+    const g = state.goat;
+    g.x = x; g.z = z; g.y = 0; g.vx = 0; g.vz = 0; g.vy = 0; g.grounded = false; g.clip = 'Idle'; g.speed = 0;
+    if (state.ragdollCtl) state.ragdollCtl.abort();
+    state.ragdoll = false; state.ragdollAccum = 0;
+    const sup = querySupport(x, z, maxTop);
+    state.supportTop = sup !== null ? sup : state.supportTop;
+    state.groundY = state.supportTop + state.groundSupportOff;
+    g.y = 0; g.grounded = true;
+    state.collisionHits = 0;
+    return { x, z, supportTop: state.supportTop };
+  };
   window.__preparePadView = () => {
     state.active.clear();
     updateLitInstances();
@@ -2872,6 +3159,8 @@ async function init() {
     if (state.ragdollCtl) state.ragdollCtl.abort();
     state.ragdoll = false; state.ragdollStart = null; state.ragdollAccum = 0;
     state.goat.roll = 0; state.goat.pitch = 0; state.goat.spinX = 0; state.goat.spinZ = 0;
+    state.triedPerfectLanding = false; state.triedJumpTime = -100;
+    state.lastLanding = null;
     state.camYaw = (scene.header.camera.yawDeg ?? -118.24) * Math.PI / 180;
     state.camPitch = -15.875 * Math.PI / 180;
     state.camDist = 495;
@@ -2933,6 +3222,8 @@ async function init() {
     dancerMeshSource: dancer ? 'extracted_ue3' : 'missing',
     dancerBBox: state.dancerScreenBBox.slice(),
     physicsBodies: state.physicsBodies,
+    authenticPhysicsProps: state.authoredPhysicsProps || [],
+    stagedPhysicsPropsRemoved: true,
     ragdollTested: state.ragdollTested,
     goatDisplacement: state.goatDisplacement,
     goatBones: goatRig ? goatRig.bones : 0,
@@ -2977,6 +3268,8 @@ async function init() {
     y: state.goat.y, vy: state.goat.vy, vx: state.goat.vx, vz: state.goat.vz,
     landRemain: state.landRemain,
     lastLanding: state.lastLanding,
+    impactEvents: state.impactEvents.slice(-8),
+    triedPerfectLanding: state.triedPerfectLanding,
     jumpEvents: state.jumpEvents.slice(-8),
     transitions: state.fallTransitions.slice(-24),
     skinned: goatRig ? Array.from(goatRig.skinned) : [],
