@@ -252,12 +252,15 @@ void main() {
   int ch = int(vParams.x + 0.5);
   float v = ch == 0 ? (vParams.z < 0.5 ? texture(uText0, uv).r : texture(uText1, uv).r)
           : (ch == 1 ? txt.g : txt.b);
-  v = smoothstep(0.10, 0.55, v);
-  vec3 comp = pow(max(b.rgb, vec3(0.0)), vec3(vParams.y)) * (1.0 - v);
-  vec3 tint = pow(max(vColor.rgb, vec3(0.0)), vec3(1.0 / 2.2));
-  vec3 col = comp * tint;
-  col *= mix(1.0, 1.45, vColor.a);
-  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  // Exact cooked Buttons_*_Mat graph (old browser compositor + captured Linux
+  // final gamma 2.0): srgb->linear base ^ contrast * (1 - linear text mask),
+  // multiplied by linear HDR Color*Brightness in the diffuse+emissive graph.
+  float mask = pow(clamp(v, 0.0, 1.0), 2.2);
+  vec3 baseLin = pow(max(b.rgb, vec3(0.0)), vec3(2.2));
+  vec3 compLin = pow(max(baseLin, vec3(0.0)), vec3(vParams.y)) * (1.0 - mask);
+  vec3 tintLin = max(vColor.rgb, vec3(0.0));
+  vec3 colLin = compLin * tintLin * 2.0 * mix(1.0, 1.36, vColor.a);
+  outColor = vec4(sqrt(clamp(colLin, 0.0, 1.0)), 1.0);
 }`;
 
 const dancerVS = `#version 300 es
