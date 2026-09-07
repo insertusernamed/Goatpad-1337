@@ -115,6 +115,7 @@ function makeProgram(vsSrc, fsSrc, name) {
 }
 
 const basicVS = `#version 300 es
+precision highp float;
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNorm;
 layout(location=2) in vec2 aUv;
@@ -122,6 +123,7 @@ layout(location=3) in vec2 aLmUv;
 layout(location=4) in vec3 aLmS0;
 layout(location=5) in vec3 aLmS1;
 layout(location=6) in vec4 aTan;
+layout(location=7) in vec4 aCell;
 uniform mat4 uVP;
 uniform mat4 uModel;
 out vec3 vNorm;
@@ -132,6 +134,7 @@ out vec3 vLmS0;
 out vec3 vLmS1;
 out vec3 vTangent;
 out vec3 vBitangent;
+out vec4 vCell;
 void main() {
   vec4 wp = uModel * vec4(aPos, 1.0);
   vWorldPos = wp.xyz;
@@ -142,6 +145,7 @@ void main() {
   vLmUv = aLmUv;
   vLmS0 = aLmS0;
   vLmS1 = aLmS1;
+  vCell = aCell;
   vec3 wN = normalize(vNorm);
   vec3 wT = mat3(uModel) * aTan.xyz;
   wT = dot(wT, wT) > 1e-8 ? normalize(wT) : vec3(0.0);
@@ -150,7 +154,11 @@ void main() {
   gl_Position = uVP * wp;
 }`;
 const basicFS = `#version 300 es
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 in vec3 vNorm;
 in vec2 vUv;
 in vec3 vWorldPos;
@@ -159,6 +167,7 @@ in vec3 vLmS0;
 in vec3 vLmS1;
 in vec3 vTangent;
 in vec3 vBitangent;
+in vec4 vCell;
 uniform vec3 uColor;
 uniform sampler2D uTex;
 uniform sampler2D uLmAvg;
@@ -169,6 +178,7 @@ uniform float uAlphaTest;
 uniform vec3 uSpecColor;
 uniform float uSpecPow;
 uniform vec2 uUvScale;
+uniform vec2 uLmTexel;
 uniform vec3 uLightDir;
 uniform vec3 uCamPos;
 out vec4 outColor;
@@ -187,8 +197,16 @@ void main() {
   // Authentic baked UE3 lightmap path (NormalizedAverageColor * directional max
   // component; no-normal-map diffuse transfer = 1/3 as in the UE3 base pass).
   float hasLm = step(1e-5, dot(vLmS0, vec3(1.0)));
-  vec3 lmAvg = texture(uLmAvg, vLmUv).rgb * vLmS0;
-  vec3 lmDir = texture(uLmDir, vLmUv).rgb * vLmS1;
+  // Lightmap atlases pack 173 authored cells (many 16-32 px) with 1 px gutters in
+  // one 2048x4096 texture. Mipmapping averaged across cells/gutters into black
+  // blocks that popped/flickered with camera motion; atlases are loaded without
+  // mips and every fragment samples strictly inside its own authored cell
+  // (half-texel inset) so bilinear taps never bleed into neighboring cells.
+  vec2 lmMin = vCell.xy + uLmTexel * 0.5;
+  vec2 lmMax = vCell.zw - uLmTexel * 0.5;
+  vec2 lmUv = (lmMax.x > lmMin.x && lmMax.y > lmMin.y) ? clamp(vLmUv, lmMin, lmMax) : vLmUv;
+  vec3 lmAvg = texture(uLmAvg, lmUv).rgb * vLmS0;
+  vec3 lmDir = texture(uLmDir, lmUv).rgb * vLmS1;
   // UE3 baked-light exposure calibrated to the authentic reference frame.
   vec3 lmIrr = lmAvg * dot(lmDir, vec3(1.0 / 3.0)) * 0.75;
   vec3 lin = albedo * mix(vec3(shade), lmIrr, hasLm);
@@ -217,6 +235,7 @@ void main() {
 }`;
 
 const padVS = `#version 300 es
+precision highp float;
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNorm;
 layout(location=2) in vec2 aUv;
@@ -264,6 +283,7 @@ void main() {
 }`;
 
 const dancerVS = `#version 300 es
+precision highp float;
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNorm;
 layout(location=2) in vec2 aUv;
@@ -286,7 +306,11 @@ void main() {
   gl_Position = uVP * wp;
 }`;
 const dancerFS = `#version 300 es
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 in vec2 vUv;
 in vec3 vNorm;
 uniform sampler2D uTex;
@@ -300,6 +324,7 @@ void main() {
 
 // Authentic playable goat: GPU-skinned UE3 goat rig (34 bones, Idle/Run/Sprint).
 const goatVS = `#version 300 es
+precision highp float;
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNorm;
 layout(location=2) in vec2 aUv;
@@ -322,7 +347,11 @@ void main() {
   gl_Position = uVP * wp;
 }`;
 const goatFS = `#version 300 es
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 in vec2 vUv;
 in vec3 vNorm;
 uniform sampler2D uTex;
@@ -344,7 +373,7 @@ const U = {
     vp: gl.getUniformLocation(basicProg, 'uVP'), model: gl.getUniformLocation(basicProg, 'uModel'),
     color: gl.getUniformLocation(basicProg, 'uColor'), tex: gl.getUniformLocation(basicProg, 'uTex'),
     useTex: gl.getUniformLocation(basicProg, 'uUseTex'), shade: gl.getUniformLocation(basicProg, 'uShade'),
-    uvScale: gl.getUniformLocation(basicProg, 'uUvScale'), alphaTest: gl.getUniformLocation(basicProg, 'uAlphaTest'),
+    uvScale: gl.getUniformLocation(basicProg, 'uUvScale'), alphaTest: gl.getUniformLocation(basicProg, 'uAlphaTest'), lmTexel: gl.getUniformLocation(basicProg, 'uLmTexel'),
     specColor: gl.getUniformLocation(basicProg, 'uSpecColor'), specPow: gl.getUniformLocation(basicProg, 'uSpecPow'),
     light: gl.getUniformLocation(basicProg, 'uLightDir'), camPos: gl.getUniformLocation(basicProg, 'uCamPos'),
     lmAvg: gl.getUniformLocation(basicProg, 'uLmAvg'), lmDir: gl.getUniformLocation(basicProg, 'uLmDir'),
@@ -367,7 +396,7 @@ const U = {
 };
 
 // ---------- asset loading ----------
-async function loadTexture(url, fallback = [128, 128, 128, 255], q = 0.5, flip = true) {
+async function loadTexture(url, fallback = [128, 128, 128, 255], q = 0.5, flip = true, mip = true) {
   const tex = gl.createTexture();
   try {
     const res = await fetch(url);
@@ -378,12 +407,18 @@ async function loadTexture(url, fallback = [128, 128, 128, 255], q = 0.5, flip =
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    if (mip) {
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      if (anisoExt && maxAniso > 0) gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    } else {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    if (anisoExt && maxAniso > 0) gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
     bmp.close?.();
   } catch (e) {
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -462,6 +497,7 @@ const state = {
   transportLog: [],
   ledOverlayDraws: [],
   goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, vx: 0, vz: 0, grounded: true, yaw: 0, onPad: null, clip: 'Idle', speed: 0 },
+  groundSpeedForward: 500,
   landRemain: 0,
   airStart: null,
   lastLanding: null,
@@ -698,7 +734,7 @@ function buildStaticDraws(scene) {
       const useLm = !!(cell && shade > 0.5 && !additive);
       const key = (ledOverlayCol >= 0 ? 'ledov' + ledOverlayCol + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + specColor.join(',') + '|' + specPow;
       let b = buckets.get(key);
-      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, shade, specColor, specPow, ledOverlayCol, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], idx: [], vbase: 0 }; buckets.set(key, b); }
+      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, shade, specColor, specPow, ledOverlayCol, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], cell: [], idx: [], vbase: 0 }; buckets.set(key, b); }
       const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData, lmuv = mesh.lmUvData || uv, tans = mesh.tanData;
       const nScale = nrm instanceof Int8Array ? 1 / 127 : 1;
       const tScale = tans instanceof Int8Array ? 1 / 127 : 1;
@@ -731,8 +767,10 @@ function buildStaticDraws(scene) {
           b.lmu.push((cell[0] + lx * cell[2]) / AW, (cell[1] + ly * cell[3]) / AH);
           b.ls0.push(s0[0], s0[1], s0[2]);
           b.ls1.push(s1[0], s1[1], s1[2]);
+          b.cell.push(cell[0] / AW, cell[1] / AH, (cell[0] + cell[2]) / AW, (cell[1] + cell[3]) / AH);
         } else {
           b.lmu.push(0, 0); b.ls0.push(0, 0, 0); b.ls1.push(0, 0, 0);
+          b.cell.push(0, 0, 0, 0);
         }
       }
       for (let k = 0; k < sm.count; k++) b.idx.push(sm.indices[k] + base);
@@ -748,7 +786,7 @@ function buildStaticDraws(scene) {
       gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
     };
     bind(0, b.pos, 3); bind(1, b.nrm, 3); bind(2, b.uv, 2);
-    bind(3, b.lmu, 2); bind(4, b.ls0, 3); bind(5, b.ls1, 3); bind(6, b.tan, 4);
+    bind(3, b.lmu, 2); bind(4, b.ls0, 3); bind(5, b.ls1, 3); bind(6, b.tan, 4); bind(7, b.cell, 4);
     const ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(b.idx), gl.STATIC_DRAW);
     gl.bindVertexArray(null);
@@ -1915,18 +1953,33 @@ function updatePhysics(dt) {
 }
 // Base-game movement / jump constants mined from the live Level_MMO_Launchpad
 // pawn (repo/docs/evidence/core-movement/values.txt, dashboard/3d/player-data.json):
-// JumpZ 650 (both GGGoatMMO pawns), WorldGravityZ -750 (native jump trace:
-// 8.15s vz=+650 -> 9.92s landing = 1.733 s air, 281.67 u apex), GroundSpeed /
+// JumpZ 650 (both GGGoatMMO pawns), WorldGravityZ -750, GroundSpeed /
 // mWalkSpeed 500, mSprintSpeed 1200, AccelRate 1175, mReverseAccelRate 425,
 // AirControl 0.4 (air accel 470), AirSpeed 2000, GroundFriction 8,
 // SlowVelocity 10, TerminalVelocity 4000.
-const JUMP_Z = 650, GRAVITY_Z = 750, TERMINAL_VELOCITY = 4000;
+// Realized pawn gravity is 2 x GetGravityZ() = 1500 u/s^2: UE3 APawn::physFalling
+// recomputes stored velocity as (Location-OldLocation)/timeTick (the sub-step
+// AVERAGE) then 2*avg - OldVelocity, doubling each gravity increment on both
+// rises and falls (goatpad/repo/docs/evidence/core-movement/gravity-2026-09-27/
+// README.md: live slope -1494.6 at WorldGravityZ -750, -758 at -375, rising
+// -1503/-1497, position-derived fall from rest ~-1500, 60 FPS verified).
+// Native jump arc from JumpZ 650: apex 650^2/(2*1500)=140.83 u, air time
+// 2*650/1500=0.8667 s. PhysX rigid bodies (ragdoll/props) use RBGravityZ once
+// per step (-750) and are NOT doubled.
+const JUMP_Z = 650, GRAVITY_Z = 750, PAWN_GRAVITY_Z = 2 * GRAVITY_Z, TERMINAL_VELOCITY = 4000;
 const WALK_SPEED = 500, SPRINT_SPEED = 1200, GROUND_ACCEL = 1175, REVERSE_ACCEL = 425;
 const AIR_CONTROL = 0.4, AIR_ACCEL = GROUND_ACCEL * AIR_CONTROL, AIR_SPEED = 2000;
 const GROUND_FRICTION = 8, SLOW_VELOCITY = 10;
-// Mined player-data.json pawn.turnSpeed: 2*pi rad/s (360 deg/s). UE3 turns the
-// pawn yaw toward its desired movement direction; no single-frame snap.
-const TURN_SPEED = 6.283185307179586;
+// Mined from the shipped script text (GoatGame/Content/Script/GoatGame.u):
+// GGPlayerControllerGame.UpdateRotation turns the pawn with
+// RInterpTo(Rotation, yaw, deltaTime, mPawnTurnInterpSpeed) where cooked
+// Default__GGPawnBase mPawnTurnInterpSpeed = 5.0 (same for the non-flying goat
+// on ground and in air). RInterpTo = Current + (Target-Current)*min(1, dt*5),
+// i.e. 8.3% of the remaining angle per 60 Hz frame, never a single-frame snap.
+// GGGoat.UpdateGroundSpeed decays the forward speed cap from sprint 1200 back
+// to walk 500 with FInterpTo(..., mDecelerateInterpSpeed = 10) and snaps < 1.
+const PAWN_TURN_INTERP_SPEED = 5.0;
+const GROUND_DECEL_INTERP_SPEED = 10.0;
 // Mined GGGoat landing/wall impact rules (dashboard/3d/goat-ragdoll.json rules,
 // ragdoll.js canLandWithCurrentRotation/shouldRagdollOnLanding, player.js
 // recordPerfectLandingAttempt/completedPerfectLanding):
@@ -1942,13 +1995,16 @@ function recordPerfectLandingAttempt(g) {
   state.triedPerfectLanding = true;
   state.triedJumpTime = state.pawnTime;
 }
+// UE3 RInterpTo on yaw: shortest angular difference, scaled by
+// min(1, dt * mPawnTurnInterpSpeed); no angular snap.
 function turnGoatToward(g, targetYaw, dt) {
   let diff = targetYaw - g.yaw;
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
-  const maxStep = TURN_SPEED * dt;
-  if (Math.abs(diff) <= maxStep) g.yaw = targetYaw;
-  else g.yaw += (diff > 0 ? 1 : -1) * maxStep;
+  const alpha = Math.min(1, dt * PAWN_TURN_INTERP_SPEED);
+  g.yaw += diff * alpha;
+  while (g.yaw > Math.PI) g.yaw -= Math.PI * 2;
+  while (g.yaw < -Math.PI) g.yaw += Math.PI * 2;
 }
 // APawn::ApplyVelocityBraking ported verbatim from the validated base-game
 // controller (goatpad/repo/3d/player.js): substeps <=0.03 s, removes
@@ -2006,6 +2062,17 @@ function updateGame(dt) {
     if (state.keyDown.has('KeyA') || state.keyDown.has('ArrowLeft')) mx -= 1;
     if (state.touch.magnitude > 0) { mx += state.touch.right; mz += state.touch.forward; }
     const sprint = state.keyDown.has('ShiftLeft') || state.keyDown.has('ShiftRight');
+    // GGGoat.UpdateGroundSpeed: forward speed cap moves to sprint/walk
+    // immediately on request, and decays from a higher cap with FInterpTo at
+    // mDecelerateInterpSpeed 10 (snapping when within 1 unit).
+    const desiredForward = sprint ? SPRINT_SPEED : WALK_SPEED;
+    if (state.groundSpeedForward > desiredForward) {
+      state.groundSpeedForward += (desiredForward - state.groundSpeedForward) *
+        (1 - Math.exp(-GROUND_DECEL_INTERP_SPEED * dt));
+      if (state.groundSpeedForward - desiredForward < 1) state.groundSpeedForward = desiredForward;
+    } else {
+      state.groundSpeedForward = desiredForward;
+    }
     const len = Math.hypot(mx, mz);
     const mag = Math.min(1, len);
     let dx = 0, dz = 0;
@@ -2027,7 +2094,7 @@ function updateGame(dt) {
       // below SLOWVELOCITY 10. (The old code only approached the target vector
       // at rate and braked at exp(-8dt), i.e. half the engine friction, which
       // caused the reported ice-style slide and slow reversals.)
-      const maxSpeed = (sprint ? SPRINT_SPEED : WALK_SPEED) * (mag > 0 ? mag : 1);
+      const maxSpeed = state.groundSpeedForward * (mag > 0 ? mag : 1);
       if (mag > 0) {
         const size = Math.hypot(g.vx, g.vz);
         g.vx -= (g.vx - dx * size) * dt * GROUND_FRICTION;
@@ -2106,13 +2173,14 @@ function updateGame(dt) {
         state.keyDown.delete('Space');
       }
     }
-    // APawn::physFalling: gravity -750 (native jump trace 1.733 s air time),
-    // TerminalVelocity 4000; landing clamps y=0 and triggers Land hold.
+    // APawn::physFalling: realized gravity 2 * WorldGravityZ = 1500 u/s^2
+    // (UE3 velocity refinement; native gravity capture), TerminalVelocity 4000;
+    // landing clamps y=0 and triggers Land hold.
     if (!g.grounded || g.y > 0 || g.vy !== 0) {
       const vy0 = g.vy;
-      if (!g.grounded) g.vy = Math.max(-TERMINAL_VELOCITY, vy0 - GRAVITY_Z * dt);
-      // Trapezoidal vertical step matches the continuous 650/-750 ballistic arc
-      // (apex 281.25 u, air time 1.733 s) independent of 60 Hz frame phase.
+      if (!g.grounded) g.vy = Math.max(-TERMINAL_VELOCITY, vy0 - PAWN_GRAVITY_Z * dt);
+      // Trapezoidal vertical step matches the continuous 650/-1500 ballistic arc
+      // (apex 140.83 u, air time 0.867 s) independent of 60 Hz frame phase.
       g.y += (vy0 + g.vy) * 0.5 * dt;
       if (g.y <= 0) {
         if (!g.grounded) {
@@ -2778,6 +2846,8 @@ function renderFrame(dt) {
   gl.uniform1i(U.basic.lmAvg, 1);
   gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, textures.lm_dir);
   gl.uniform1i(U.basic.lmDir, 2);
+  const lmAtlasMeta = (state.sceneHeader && state.sceneHeader.lmAtlas) || null;
+  gl.uniform2f(U.basic.lmTexel, lmAtlasMeta ? 1 / lmAtlasMeta.w : 1 / 2048, lmAtlasMeta ? 1 / lmAtlasMeta.h : 1 / 4096);
   gl.activeTexture(gl.TEXTURE0);
   for (const passAdd of [false, true]) {
     if (passAdd) {
@@ -3003,12 +3073,14 @@ async function init() {
     if (j[2] === 0.0) byName[j[0]] = loaded[i];
   });
   // Authentic UE3 lightmap atlases (average + directional max component), linear data.
+  // Lightmap atlases: no mipmaps (cell-packed atlas; mips bleed between cells).
   const lmAtlases = await Promise.all([
-    loadTexture('assets/lm_avg.webp', [0,0,0,255], 0.0, false),
-    loadTexture('assets/lm_dir.webp', [0,0,0,255], 0.0, false),
+    loadTexture('assets/lm_avg.webp', [0,0,0,255], 0.0, false, false),
+    loadTexture('assets/lm_dir.webp', [0,0,0,255], 0.0, false, false),
   ]);
   textures.lm_avg = lmAtlases[0];
   textures.lm_dir = lmAtlases[1];
+  state.lmAtlasNoMip = true;
   // Real authored prop actors become the dynamic physics bodies before merged
   // static draws are built, so their static copies are excluded (no duplicates).
   initPhysicsProps(authPropData);
@@ -3032,6 +3104,14 @@ async function init() {
   state.padTexturesUnique = (scene.header.meta && scene.header.meta.padAtlasUnique) || 0;
   state.dancerBones = dancerData.bones.length;
   state.worldMeta = scene.header.meta || {};
+  state.sceneHeader = scene.header;
+  let sceneMaxCoord = 0;
+  for (const a of scene.header.actors) {
+    const M = a.model;
+    const v = Math.max(Math.abs(M[12]), Math.abs(M[13]), Math.abs(M[14]));
+    if (v > sceneMaxCoord) sceneMaxCoord = v;
+  }
+  state.sceneMaxCoord = sceneMaxCoord;
 
   const cam = scene.header.camera || {};
   state.camYaw = (cam.yawDeg ?? -118.24) * Math.PI / 180;
@@ -3077,6 +3157,25 @@ async function init() {
   state.renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
   state.version = gl.getParameter(gl.VERSION);
   window.__launchpad = state;
+  window.__shaderPrecisionInfo = () => {
+    const hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
+    const mp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.MEDIUM_FLOAT);
+    let lmMinFilter = null;
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, textures.lm_avg);
+      lmMinFilter = gl.getTexParameter(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER);
+    } catch (e) {}
+    return {
+      highp: hp ? { rangeMax: hp.rangeMax, precision: hp.precision } : null,
+      mediump: mp ? { rangeMax: mp.rangeMax, precision: mp.precision } : null,
+      basicFSPrecision: /#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;/.test(basicFS) ? 'highp-guarded' : 'mediump',
+      allFragmentShadersGuarded: [basicFS, padFS, dancerFS, goatFS].every(fs => /precision highp float;/.test(fs)),
+      sceneMaxCoord: Math.round(state.sceneMaxCoord || 0),
+      lmAtlasMinFilter: lmMinFilter,
+      lmAtlasNoMip: lmMinFilter === gl.LINEAR,
+      requiresExponent: Math.ceil(Math.log2(Math.max(1, state.sceneMaxCoord || 1))),
+    };
+  };
   window.__cameraInfo = () => ({
     yawDeg: state.camYaw * 180 / Math.PI,
     pitchDeg: state.camPitch * 180 / Math.PI,
@@ -3170,6 +3269,7 @@ async function init() {
     state.camTargetYOff = 45;
     state.goat.yaw = state.camYaw;
     state.goat.clip = 'Idle'; state.goat.speed = 0;
+    state.groundSpeedForward = WALK_SPEED;
     state.active.clear();
     const sp = padGridKey.get('2,6');
     if (sp) state.active.add(sp.index);
@@ -3274,6 +3374,12 @@ async function init() {
     impactEvents: state.impactEvents.slice(-8),
     triedPerfectLanding: state.triedPerfectLanding,
     jumpEvents: state.jumpEvents.slice(-8),
+    physics: {
+      jumpZ: JUMP_Z, worldGravityZ: GRAVITY_Z, effectiveGravity: PAWN_GRAVITY_Z,
+      airControl: AIR_CONTROL, airSpeed: AIR_SPEED, terminalVelocity: TERMINAL_VELOCITY,
+      turnInterpSpeed: PAWN_TURN_INTERP_SPEED, decelerateInterpSpeed: GROUND_DECEL_INTERP_SPEED,
+      groundSpeedForward: state.groundSpeedForward,
+    },
     transitions: state.fallTransitions.slice(-24),
     skinned: goatRig ? Array.from(goatRig.skinned) : [],
   });
