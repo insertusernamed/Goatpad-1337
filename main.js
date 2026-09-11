@@ -181,7 +181,30 @@ uniform vec2 uUvScale;
 uniform vec2 uLmTexel;
 uniform vec3 uLightDir;
 uniform vec3 uCamPos;
+uniform float uOpacity;
+uniform sampler2D uReflTex;
+uniform float uReflMode;
+uniform vec3 uReflScale;
 out vec4 outColor;
+vec3 sampleGlassRefl(vec3 R) {
+  vec3 a = abs(R);
+  float ma; vec2 sc; float face;
+  if (a.x >= a.y && a.x >= a.z) {
+    ma = a.x;
+    if (R.x > 0.0) { face = 0.0; sc = vec2(-R.z, -R.y); } else { face = 1.0; sc = vec2(R.z, -R.y); }
+  } else if (a.y >= a.z) {
+    ma = a.y;
+    if (R.y > 0.0) { face = 2.0; sc = vec2(R.x, R.z); } else { face = 3.0; sc = vec2(R.x, -R.z); }
+  } else {
+    ma = a.z;
+    if (R.z > 0.0) { face = 4.0; sc = vec2(R.x, -R.y); } else { face = 5.0; sc = vec2(-R.x, -R.y); }
+  }
+  vec2 uv = 0.5 + 0.5 * sc / ma;
+  float col = mod(face, 3.0);
+  float row = floor(face / 3.0);
+  vec2 auv = vec2((col + uv.x) / 3.0, (row + uv.y) / 2.0);
+  return texture(uReflTex, auv).rgb;
+}
 void main() {
   vec3 albedo = uColor;
   if (uUseTex > 0.5) {
@@ -231,7 +254,13 @@ void main() {
     // reference Launchpad foreground sheen vs the dark Desk_01 matte response.
     lin += uSpecColor * rawAvg * dot(rawDir, transfer) * 0.42;
   }
-  outColor = vec4(pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+  if (uReflMode > 0.5) {
+    vec3 Vr = normalize(uCamPos - vWorldPos);
+    vec3 Rr = reflect(-Vr, normalize(vNorm));
+    vec3 refl = pow(max(sampleGlassRefl(Rr), vec3(0.0)), vec3(2.2));
+    lin += refl * uReflScale;
+  }
+  outColor = vec4(pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2)), uOpacity);
 }`;
 
 const padVS = `#version 300 es
@@ -377,6 +406,10 @@ const U = {
     specColor: gl.getUniformLocation(basicProg, 'uSpecColor'), specPow: gl.getUniformLocation(basicProg, 'uSpecPow'),
     light: gl.getUniformLocation(basicProg, 'uLightDir'), camPos: gl.getUniformLocation(basicProg, 'uCamPos'),
     lmAvg: gl.getUniformLocation(basicProg, 'uLmAvg'), lmDir: gl.getUniformLocation(basicProg, 'uLmDir'),
+    opacity: gl.getUniformLocation(basicProg, 'uOpacity'),
+    reflTex: gl.getUniformLocation(basicProg, 'uReflTex'),
+    reflMode: gl.getUniformLocation(basicProg, 'uReflMode'),
+    reflScale: gl.getUniformLocation(basicProg, 'uReflScale'),
   },
   pad: {
     vp: gl.getUniformLocation(padProg, 'uVP'), base: gl.getUniformLocation(padProg, 'uBase'),
@@ -519,6 +552,7 @@ const state = {
   ragdoll: false,
   ragdollCtl: null, ragdollCollision: null, ragdollProxies: null, ragdollAccum: 0,
   ragdollStandUps: 0, ragdollEvents: [], ragdollMountOff: 15,
+  ragdollLaunch: null, ragdollControl: { frames: 0, applied: 0, lastDv: [0, 0, 0], lastDir: [0, 0], yaw: 0 },
   goatDisplacement: 0,
   ragdollStart: null,
   viewName: 'spawn',
@@ -540,6 +574,7 @@ let litPadInstances = null;
 let litPadVAOs = null;
 let goatModel = null;
 let staticDraws = [];
+let staticTransDraws = [];
 let ledOverlayDraws = [];
 let audioFetcherStarted = false;
 let offlineDecodeCtx = null;
@@ -727,14 +762,20 @@ function buildStaticDraws(scene) {
       const specPow = m.sp !== undefined ? m.sp : 15.0;
       const additive = m.blend === 'BLEND_Additive';
       const masked = m.blend === 'BLEND_Masked' && ['beech_03','beech_01_beech_a','Bush_01','Bush_02','Grass_02'].includes(a.mesh);
-      const shade = m.blend === 'BLEND_Translucent' ? 0.0 : 1.0;
+      // Authentic UE3 BLEND_Translucent (house window + Hotel_Glass_APEX panes):
+      // opacity from the mined material (0.25), emissive reflectionCube atlas when authored.
+      const translucent = m.blend === 'BLEND_Translucent';
+      const opacity = translucent ? (m.opacity !== undefined ? m.opacity : 1.0) : 1.0;
+      const reflName = translucent && m.refl ? m.refl : null;
+      const reflScale = reflName ? (m.rs || [0.5, 0.5, 0.5]) : [0, 0, 0];
+      const shade = translucent ? 0.0 : 1.0;
       const subLm = a.subLm && a.subLm[si] ? a.subLm[si] : a.lm;
       const atlas = scene.header.lmAtlas;
       const cell = subLm && atlas ? atlas.cells[subLm.avg] : null;
       const useLm = !!(cell && shade > 0.5 && !additive);
-      const key = (ledOverlayCol >= 0 ? 'ledov' + ledOverlayCol + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + specColor.join(',') + '|' + specPow;
+      const key = (translucent ? 'tr' + actorIdx + '|' : '') + (ledOverlayCol >= 0 ? 'ledov' + ledOverlayCol + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + opacity + '|' + (reflName || '') + '|' + specColor.join(',') + '|' + specPow;
       let b = buckets.get(key);
-      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, shade, specColor, specPow, ledOverlayCol, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], cell: [], idx: [], vbase: 0 }; buckets.set(key, b); }
+      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, translucent, opacity, reflTex: reflName && textures.cube ? (textures.cube[reflName] || null) : null, reflName, reflScale, shade, specColor, specPow, ledOverlayCol, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], cell: [], idx: [], vbase: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
       const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData, lmuv = mesh.lmUvData || uv, tans = mesh.tanData;
       const nScale = nrm instanceof Int8Array ? 1 / 127 : 1;
       const tScale = tans instanceof Int8Array ? 1 / 127 : 1;
@@ -746,9 +787,11 @@ function buildStaticDraws(scene) {
       const s0 = subLm ? subLm.s0 : [0,0,0], s1 = subLm ? subLm.s1 : [0,0,0];
       for (let i = 0; i < vc; i++) {
         const x = pos[i*3], y = pos[i*3+1], z = pos[i*3+2];
-        b.pos.push(M[0]*x + M[4]*y + M[8]*z + M[12],
-                   M[1]*x + M[5]*y + M[9]*z + M[13],
-                   M[2]*x + M[6]*y + M[10]*z + M[14]);
+        const wx = M[0]*x + M[4]*y + M[8]*z + M[12];
+        const wy = M[1]*x + M[5]*y + M[9]*z + M[13];
+        const wz = M[2]*x + M[6]*y + M[10]*z + M[14];
+        b.pos.push(wx, wy, wz);
+        if (b.translucent) { b.cx += wx; b.cy += wy; b.cz += wz; }
         const nx = nrm[i*3] * nScale, ny = nrm[i*3+1] * nScale, nz = nrm[i*3+2] * nScale;
         b.nrm.push(M[0]*nx + M[4]*ny + M[8]*nz,
                    M[1]*nx + M[5]*ny + M[9]*nz,
@@ -793,14 +836,18 @@ function buildStaticDraws(scene) {
     const draw = {
       vao, count: b.idx.length, type: gl.UNSIGNED_INT,
       color: b.color, tex: b.tex, uvScale: b.uvScale, additive: b.additive, masked: b.masked, shade: b.shade,
+      translucent: b.translucent, opacity: b.opacity, reflTex: b.reflTex, reflMode: b.reflTex ? 1.0 : 0.0,
+      reflScale: b.reflScale, center: b.translucent ? [b.cx / Math.max(1, b.vbase), b.cy / Math.max(1, b.vbase), b.cz / Math.max(1, b.vbase)] : null,
       specColor: b.specColor, specPow: b.specPow,
     };
     if (b.ledOverlayCol >= 0) ledOverlayDraws.push({ col: b.ledOverlayCol, draw });
     else staticDraws.push(draw);
   }
-  // opaque/masked first, additive last
-  staticDraws.sort((a, b) => (a.additive ? 1 : 0) - (b.additive ? 1 : 0));
+  // opaque/masked first, translucent after, additive last
+  staticDraws.sort((a, b) => ((a.translucent ? 1 : 0) + (a.additive ? 2 : 0)) - ((b.translucent ? 1 : 0) + (b.additive ? 2 : 0)));
+  staticTransDraws = staticDraws.filter(d => d.translucent);
   state.ledOverlayDraws = ledOverlayDraws;
+  state.glassDrawCount = staticTransDraws.length;
 }
 
 // ---------- audio ----------
@@ -1283,7 +1330,39 @@ function updateRagdollGame(dt) {
   state.ragdollAccum += dt;
   const h = 1 / 120;
   let steps = 0;
+  // Midair ragdoll control: the same camera-relative WASD / touch stick input
+  // that drives the pawn feeds a directional acceleration (ground AccelRate
+  // 1175 * AirControl 0.4 = 470 u/s^2) into the solved rigid-body root while
+  // the ragdoll is active, so the player can steer/limb-flail in the air and
+  // stabilize a landing instead of tumbling as a passive object.
+  let cmx = 0, cmz = 0;
+  if (state.keyDown.has('KeyW') || state.keyDown.has('ArrowUp')) cmz += 1;
+  if (state.keyDown.has('KeyS') || state.keyDown.has('ArrowDown')) cmz -= 1;
+  if (state.keyDown.has('KeyD') || state.keyDown.has('ArrowRight')) cmx += 1;
+  if (state.keyDown.has('KeyA') || state.keyDown.has('ArrowLeft')) cmx -= 1;
+  if (state.touch.magnitude > 0) { cmx += state.touch.right; cmz += state.touch.forward; }
+  const clen = Math.hypot(cmx, cmz);
+  let cdx = 0, cdz = 0;
+  if (clen > 1e-4) {
+    const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
+    const rx = -Math.cos(state.camYaw), rz = Math.sin(state.camYaw);
+    cdx = (fx * cmz + rx * cmx) / clen;
+    cdz = (fz * cmz + rz * cmx) / clen;
+  }
+  const ctlMag = Math.min(1, clen);
+  state.ragdollControl.frames++;
+  if (clen > 1e-4) state.ragdollControl.applied++;
+  state.ragdollControl.yaw = state.camYaw;
   while (state.ragdollAccum >= h && steps < 8) {
+    const cr = ctl.rootBody();
+    if (ctl.state === 'active' && cr && clen > 1e-4) {
+      const dv = RAGDOLL_AIR_CONTROL_ACCEL * ctlMag * h;
+      // app world +x = solver -x, app world +z = solver +z (see startRagdollFromVelocity)
+      cr.velocity.x -= cdx * dv;
+      cr.velocity.z += cdz * dv;
+      state.ragdollControl.lastDv = [-(cdx * dv), 0, cdz * dv];
+      state.ragdollControl.lastDir = [cdx, cdz];
+    }
     ctl.step(h);
     state.ragdollAccum -= h;
     steps++;
@@ -1307,7 +1386,7 @@ function updateRagdollGame(dt) {
     // root body collision -> app world (-x, y, z); follow with the pawn/camera
     g.x = -p.x; g.z = p.z; // camera target tracks 18 units above the solved pawn root (Pawn.Location + look-at offset)
     g.y = p.y + 18 - (state.groundY + 45);
-    g.vx = -root.velocity.x; g.vz = -root.velocity.z; g.vy = root.velocity.y;
+    g.vx = -root.velocity.x; g.vz = root.velocity.z; g.vy = root.velocity.y;
     if (state.ragdollStart) {
       const disp = Math.hypot(g.x - state.ragdollStart.x, g.z - state.ragdollStart.z) / 100;
       if (disp > state.goatDisplacement) state.goatDisplacement = disp;
@@ -1395,9 +1474,26 @@ function toggleRagdoll() {
       state.ragdollStart = { x: g.x, z: g.z };
       state.goatDisplacement = 0;
     }
-    const velUE = [-(g.vx || 0), -(g.vz || 0), g.vy || 0];
-    const ok = startRagdollFromVelocity(velUE, 'manual');
-    if (ok) state.inputEvents.push({ type: 'ragdoll', t: performance.now() });
+    // Manual launch follows the player's current look/facing (camera yaw);
+    // from standstill use at least walk speed forward instead of dropping in
+    // place, and add an upward hop. Existing higher velocity is preserved.
+    const lookX = Math.sin(state.camYaw), lookZ = Math.cos(state.camYaw);
+    const launchSpeed = Math.max(Math.hypot(g.vx || 0, g.vz || 0), RAGDOLL_LAUNCH_SPEED);
+    const lvx = lookX * launchSpeed, lvz = lookZ * launchSpeed;
+    const lvy = Math.max(g.vy || 0, RAGDOLL_LAUNCH_UP);
+    const velUE = [-lvx, -lvz, lvy];
+    const launchInfo = {
+      t: +performance.now().toFixed(1), facingYaw: +state.camYaw.toFixed(4),
+      look: [+lookX.toFixed(4), +lookZ.toFixed(4)],
+      launchAppVel: [+lvx.toFixed(2), +lvy.toFixed(2), +lvz.toFixed(2)],
+      speed: +launchSpeed.toFixed(2), up: +lvy.toFixed(2),
+    };
+    const ok = startRagdollFromVelocity(velUE, 'manual-facing-launch', { launch: launchInfo });
+    if (ok) {
+      state.ragdollLaunch = launchInfo;
+      g.yaw = state.camYaw;
+      state.inputEvents.push({ type: 'ragdoll', t: performance.now() });
+    }
   } else {
     // GGPlayerInputGame.ToggleRagdoll while ragdolled = one gated StandUp attempt
     const stood = ctl.requestStandUp();
@@ -1989,6 +2085,13 @@ const GROUND_DECEL_INTERP_SPEED = 10.0;
 // > 60 deg away from the camera view (NoZDot < 0.5); else speed > 1780 ragdolls
 // unless a jump input while falling (vy < 0) occurred < 0.2 s before impact.
 const RAGDOLL_LAND_SPEED = 1780, PERFECT_LANDING_JUMP_TIME = 0.20000000298023224;
+// manual ragdoll launch ($Q / touch button) leaves
+// the goat along its current look/facing direction, even from standstill, with
+// an upward hop; WASD/touch then steer the airborne rigid body with the pawn's
+// authored AirControl acceleration (1175 * 0.4 = 470 u/s^2). Auto impact
+// ragdolls still inherit the pre-impact velocity exactly (GGGoat.Landed).
+const RAGDOLL_LAUNCH_SPEED = 500, RAGDOLL_LAUNCH_UP = 260;
+const RAGDOLL_AIR_CONTROL_ACCEL = GROUND_ACCEL * AIR_CONTROL;
 function recordPerfectLandingAttempt(g) {
   if (g.grounded || !(g.vy < 0)) return;
   if (!((state.pawnTime - state.triedJumpTime) > 3 || !state.triedPerfectLanding)) return;
@@ -2497,13 +2600,15 @@ function buildGoatRig(data) {
   }
   const q0 = new Float32Array(4), q1 = new Float32Array(4), qOut = new Float32Array(4);
   const posOut = new Float32Array(3);
-  function samplePos(times, vals, stride, t, out) {
+  const posA = new Float32Array(n * 3), quatA = new Float32Array(n * 4);
+  const posB = new Float32Array(n * 3), quatB = new Float32Array(n * 4);
+  function samplePos(times, vals, stride, t, out, off) {
     const len = times.length;
-    if (len <= 1 || t <= times[0]) { for (let k = 0; k < stride; k++) out[k] = vals[k]; return; }
-    if (t >= times[len - 1]) { const off = (len - 1) * stride; for (let k = 0; k < stride; k++) out[k] = vals[off + k]; return; }
+    if (len <= 1 || t <= times[0]) { for (let k = 0; k < stride; k++) out[off + k] = vals[k]; return; }
+    if (t >= times[len - 1]) { const o = (len - 1) * stride; for (let k = 0; k < stride; k++) out[off + k] = vals[o + k]; return; }
     let i = 0; while (i + 1 < len && times[i + 1] < t) i++;
     const u = (t - times[i]) / Math.max(1e-8, times[i + 1] - times[i]);
-    for (let k = 0; k < stride; k++) out[k] = vals[i * stride + k] * (1 - u) + vals[(i + 1) * stride + k] * u;
+    for (let k = 0; k < stride; k++) out[off + k] = vals[i * stride + k] * (1 - u) + vals[(i + 1) * stride + k] * u;
   }
   function slerp(a, b, u, out) {
     let ax = a[0], ay = a[1], az = a[2], aw = a[3];
@@ -2523,40 +2628,40 @@ function buildGoatRig(data) {
     out[2] = az * wa + bz * wb; out[3] = aw * wa + bw * wb;
     return out;
   }
-  function evaluate(clipName, t) {
-    const c = clips[clipName];
-    if (!c) return;
-    const dur = c.duration;
-    // Goat_AnimTree: Jump/PreLand/Land are UDKAnimNodeSequence without bLooping
-    // (LoopOnce + clampWhenFinished); Idle/Run/Sprint/JumpIdle loop.
-    const oneShot = clipName === 'Jump' || clipName === 'PreLand' || clipName === 'Land';
-    const tt = oneShot ? Math.min(t, dur) : ((t % dur) + dur) % dur;
-    for (let i = 0; i < n; i++) {
-      const b = bones[i], tr = c.tracks[i];
-      let px = b.position[0], py = b.position[1], pz = b.position[2];
-      let qx = b.quaternion[0], qy = b.quaternion[1], qz = b.quaternion[2], qw = b.quaternion[3];
-      let q = b.quaternion;
-      if (tr) {
-        if (tr.positionTimes && tr.positionTimes.length > 1) {
-          samplePos(tr.positionTimes, tr.positions, 3, tt, posOut);
-          px = posOut[0]; py = posOut[1]; pz = posOut[2];
-        } else if (tr.positions && tr.positions.length >= 3) {
-          px = tr.positions[0]; py = tr.positions[1]; pz = tr.positions[2];
-        }
-        if (tr.quaternionTimes && tr.quaternionTimes.length > 1) {
-          const times = tr.quaternionTimes, vals = tr.quaternions, len = times.length;
-          let idx = 0; while (idx + 2 < len && times[idx + 1] < tt) idx++;
-          const ni = Math.min(len - 1, idx + 1);
-          const u = (tt - times[idx]) / Math.max(1e-8, times[ni] - times[idx]);
-          q0[0] = vals[idx * 4]; q0[1] = vals[idx * 4 + 1]; q0[2] = vals[idx * 4 + 2]; q0[3] = vals[idx * 4 + 3];
-          q1[0] = vals[ni * 4]; q1[1] = vals[ni * 4 + 1]; q1[2] = vals[ni * 4 + 2]; q1[3] = vals[ni * 4 + 3];
-          slerp(q0, q1, u, qOut);
-          q = qOut;
-        } else if (tr.quaternions && tr.quaternions.length >= 4) {
-          q = tr.quaternions;
-        }
+  // Sample one bone of a clip into local TQ arrays (UE3 Goat_AnimTree clips are
+  // looping sequences except UDKAnimNodeSequence one-shots Jump/PreLand/Land).
+  function sampleBoneTQ(c, oneShot, tt, i, outP, outQ, o3, o4) {
+    const b = bones[i], tr = c.tracks[i];
+    let px = b.position[0], py = b.position[1], pz = b.position[2];
+    let q = b.quaternion;
+    if (tr) {
+      if (tr.positionTimes && tr.positionTimes.length > 1) {
+        samplePos(tr.positionTimes, tr.positions, 3, tt, posOut, 0);
+        px = posOut[0]; py = posOut[1]; pz = posOut[2];
+      } else if (tr.positions && tr.positions.length >= 3) {
+        px = tr.positions[0]; py = tr.positions[1]; pz = tr.positions[2];
       }
-      mat4FromTQ(px, py, pz, q, localMats[i]);
+      if (tr.quaternionTimes && tr.quaternionTimes.length > 1) {
+        const times = tr.quaternionTimes, vals = tr.quaternions, len = times.length;
+        let idx = 0; while (idx + 2 < len && times[idx + 1] < tt) idx++;
+        const ni = Math.min(len - 1, idx + 1);
+        const u = (tt - times[idx]) / Math.max(1e-8, times[ni] - times[idx]);
+        q0[0] = vals[idx * 4]; q0[1] = vals[idx * 4 + 1]; q0[2] = vals[idx * 4 + 2]; q0[3] = vals[idx * 4 + 3];
+        q1[0] = vals[ni * 4]; q1[1] = vals[ni * 4 + 1]; q1[2] = vals[ni * 4 + 2]; q1[3] = vals[ni * 4 + 3];
+        slerp(q0, q1, u, qOut);
+        q = qOut;
+      } else if (tr.quaternions && tr.quaternions.length >= 4) {
+        q = tr.quaternions;
+      }
+    }
+    outP[o3] = px; outP[o3 + 1] = py; outP[o3 + 2] = pz;
+    outQ[o4] = q[0]; outQ[o4 + 1] = q[1]; outQ[o4 + 2] = q[2]; outQ[o4 + 3] = q[3];
+  }
+  function skinFromTQ(P, Q) {
+    for (let i = 0; i < n; i++) {
+      const o3 = i * 3, o4 = i * 4;
+      q0[0] = Q[o4]; q0[1] = Q[o4 + 1]; q0[2] = Q[o4 + 2]; q0[3] = Q[o4 + 3];
+      mat4FromTQ(P[o3], P[o3 + 1], P[o3 + 2], q0, localMats[i]);
     }
     computeBoneWorld(localMats);
     for (let i = 0; i < n; i++) {
@@ -2564,22 +2669,71 @@ function buildGoatRig(data) {
       skinned.set(tmpM, i * 16);
     }
   }
+  function evaluate(clipName, t) {
+    const c = clips[clipName];
+    if (!c) return;
+    const oneShot = clipName === 'Jump' || clipName === 'PreLand' || clipName === 'Land' || clipName === 'Ram';
+    const dur = c.duration;
+    const tt = oneShot ? Math.min(t, dur) : ((t % dur) + dur) % dur;
+    for (let i = 0; i < n; i++) sampleBoneTQ(c, oneShot, tt, i, posA, quatA, i * 3, i * 4);
+    skinFromTQ(posA, quatA);
+  }
+  // Goat_AnimTree ground locomotion branch: UDKAnimBlendBySpeed `sprintBlendNode`
+  // (MinSpeed=500, MaxSpeed=554) crossfades the looping Run and Sprint children
+  // continuously; both children run on their own looping clocks and their local
+  // bone transforms are blended by speed weight (pos lerp, quat slerp).
+  function evaluateBlend(aName, ta, bName, tb, w) {
+    const ca = clips[aName], cb = clips[bName];
+    if (!ca || !cb) return;
+    const tta = ((ta % ca.duration) + ca.duration) % ca.duration;
+    const ttb = ((tb % cb.duration) + cb.duration) % cb.duration;
+    for (let i = 0; i < n; i++) {
+      const o3 = i * 3, o4 = i * 4;
+      sampleBoneTQ(ca, false, tta, i, posA, quatA, o3, o4);
+      sampleBoneTQ(cb, false, ttb, i, posB, quatB, o3, o4);
+      for (let k = 0; k < 3; k++) posA[o3 + k] = posA[o3 + k] * (1 - w) + posB[o3 + k] * w;
+      q0[0] = quatA[o4]; q0[1] = quatA[o4 + 1]; q0[2] = quatA[o4 + 2]; q0[3] = quatA[o4 + 3];
+      q1[0] = quatB[o4]; q1[1] = quatB[o4 + 1]; q1[2] = quatB[o4 + 2]; q1[3] = quatB[o4 + 3];
+      slerp(q0, q1, w, qOut);
+      quatA[o4] = qOut[0]; quatA[o4 + 1] = qOut[1]; quatA[o4 + 2] = qOut[2]; quatA[o4 + 3] = qOut[3];
+    }
+    skinFromTQ(posA, quatA);
+  }
   let activeClip = null, clipTime = 0, fade = 1;
+  let runTime = 0, sprintTime = 0, lastSprintBlend = 0;
   goatRig = {
     vao, count: sub.count, type: sub.type, bones: n, skinned, clips,
     bonesData: bones, localMats, worlds, invRest, computeBoneWorld,
     get clip() { return activeClip; },
     get time() { return clipTime; },
-    update(dt, clipName, blendTime) {
+    get sprintBlend() { return lastSprintBlend; },
+    get runTime() { return runTime; },
+    get sprintTime() { return sprintTime; },
+    update(dt, clipName, blendTime, sprintBlend) {
       if (!clipName || !clips[clipName]) return;
-      if (clipName !== activeClip) {
-        prevSkinned.set(skinned);
+      const fam = clipName === 'Run' || clipName === 'Sprint';
+      const wasFam = activeClip === 'Run' || activeClip === 'Sprint';
+      if (fam) {
+        const w = Math.max(0, Math.min(1, sprintBlend == null ? (clipName === 'Sprint' ? 1 : 0) : sprintBlend));
+        lastSprintBlend = w;
+        if (!wasFam) { prevSkinned.set(skinned); fade = 0; runTime = 0; sprintTime = 0; }
         activeClip = clipName;
-        clipTime = 0;
-        fade = 0;
+        runTime += dt; sprintTime += dt;
+        clipTime = clipName === 'Sprint' ? sprintTime : runTime;
+        if (w <= 0.0001) evaluate('Run', runTime);
+        else if (w >= 0.9999) evaluate('Sprint', sprintTime);
+        else evaluateBlend('Run', runTime, 'Sprint', sprintTime, w);
+      } else {
+        if (wasFam) { runTime = 0; sprintTime = 0; }
+        if (clipName !== activeClip) {
+          prevSkinned.set(skinned);
+          activeClip = clipName;
+          clipTime = 0;
+          fade = 0;
+        }
+        clipTime += dt;
+        evaluate(activeClip, clipTime);
       }
-      clipTime += dt;
-      evaluate(activeClip, clipTime);
       const bt = Math.max(0.01, blendTime || 0.12);
       if (fade < 1) {
         fade = Math.min(1, fade + dt / bt);
@@ -2848,48 +3002,60 @@ function renderFrame(dt) {
   gl.uniform1i(U.basic.lmDir, 2);
   const lmAtlasMeta = (state.sceneHeader && state.sceneHeader.lmAtlas) || null;
   gl.uniform2f(U.basic.lmTexel, lmAtlasMeta ? 1 / lmAtlasMeta.w : 1 / 2048, lmAtlasMeta ? 1 / lmAtlasMeta.h : 1 / 4096);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, textures.cube ? textures.cube.Level_02 : null);
+  gl.uniform1i(U.basic.reflTex, 3);
   gl.activeTexture(gl.TEXTURE0);
-  for (const passAdd of [false, true]) {
-    if (passAdd) {
-      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.depthMask(false);
+  // Sort translucent glass back-to-front for stable alpha compositing.
+  if (staticTransDraws.length > 1) {
+    for (const d of staticTransDraws) {
+      const dx = d.center[0] - camEye[0], dy = d.center[1] - camEye[1], dz = d.center[2] - camEye[2];
+      d._d2 = dx * dx + dy * dy + dz * dz;
     }
-    for (const d of staticDraws) {
-      if (!!d.additive !== passAdd) continue;
-      gl.bindVertexArray(d.vao);
-      gl.uniform3fv(U.basic.color, d.color);
-      gl.uniform1f(U.basic.shade, d.shade);
-      gl.uniform1f(U.basic.alphaTest, d.masked ? 1.0 : 0.0);
-      gl.uniform3fv(U.basic.specColor, d.specColor || [0, 0, 0]);
-      gl.uniform1f(U.basic.specPow, d.specPow || 15.0);
-      gl.uniform2f(U.basic.uvScale, d.uvScale[0], d.uvScale[1]);
-      if (d.tex) {
-        gl.bindTexture(gl.TEXTURE_2D, d.tex);
-        gl.uniform1f(U.basic.useTex, 1.0);
-      } else {
-        gl.uniform1f(U.basic.useTex, 0.0);
-      }
-      gl.drawElements(gl.TRIANGLES, d.count, d.type, 0);
-    }
-    if (!passAdd) {
-      for (const o of ledOverlayDraws) {
-        if (o.col > state.thermosStep) continue;
-        const d = o.draw;
-        gl.bindVertexArray(d.vao);
-        gl.uniform3fv(U.basic.color, d.color);
-        gl.uniform1f(U.basic.shade, d.shade);
-        gl.uniform1f(U.basic.alphaTest, 0.0);
-        gl.uniform3fv(U.basic.specColor, d.specColor || [0, 0, 0]);
-        gl.uniform1f(U.basic.specPow, d.specPow || 15.0);
-        gl.uniform2f(U.basic.uvScale, d.uvScale[0], d.uvScale[1]);
-        if (d.tex) { gl.bindTexture(gl.TEXTURE_2D, d.tex); gl.uniform1f(U.basic.useTex, 1.0); }
-        else gl.uniform1f(U.basic.useTex, 0.0);
-        gl.drawElements(gl.TRIANGLES, d.count, d.type, 0);
-      }
-    }
-    if (passAdd) {
-      gl.disable(gl.BLEND); gl.depthMask(true); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    }
+    staticTransDraws.sort((a, b) => b._d2 - a._d2);
   }
+  const applyBasic = (d) => {
+    gl.bindVertexArray(d.vao);
+    gl.uniform3fv(U.basic.color, d.color);
+    gl.uniform1f(U.basic.shade, d.shade);
+    gl.uniform1f(U.basic.alphaTest, d.masked ? 1.0 : 0.0);
+    gl.uniform1f(U.basic.opacity, d.opacity !== undefined ? d.opacity : 1.0);
+    gl.uniform1f(U.basic.reflMode, d.reflMode || 0.0);
+    gl.uniform3fv(U.basic.reflScale, d.reflScale || [0, 0, 0]);
+    gl.uniform3fv(U.basic.specColor, d.specColor || [0, 0, 0]);
+    gl.uniform1f(U.basic.specPow, d.specPow || 15.0);
+    gl.uniform2f(U.basic.uvScale, d.uvScale[0], d.uvScale[1]);
+    if (d.reflTex) { gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, d.reflTex); gl.activeTexture(gl.TEXTURE0); }
+    if (d.tex) {
+      gl.bindTexture(gl.TEXTURE_2D, d.tex);
+      gl.uniform1f(U.basic.useTex, 1.0);
+    } else {
+      gl.uniform1f(U.basic.useTex, 0.0);
+    }
+    gl.drawElements(gl.TRIANGLES, d.count, d.type, 0);
+  };
+  // pass 0 opaque/masked, pass 1 sorted translucent glass (alpha blend, no depth write), pass 2 additive
+  for (const d of staticDraws) {
+    if (d.translucent || d.additive) continue;
+    applyBasic(d);
+  }
+  if (staticTransDraws.length) {
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    for (const d of staticTransDraws) applyBasic(d);
+    gl.disable(gl.BLEND); gl.depthMask(true); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
+  for (const o of ledOverlayDraws) {
+    if (o.col > state.thermosStep) continue;
+    applyBasic(o.draw);
+  }
+  for (const d of staticDraws) {
+    if (!d.additive) continue;
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.depthMask(false);
+    applyBasic(d);
+    gl.disable(gl.BLEND); gl.depthMask(true); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
+  gl.uniform1f(U.basic.opacity, 1.0);
+  gl.uniform1f(U.basic.reflMode, 0.0);
+  gl.uniform3fv(U.basic.reflScale, [0, 0, 0]);
 
   // Authentic dynamic props: real Level_MMO_Launchpad actors at authored transforms
   // (excluded from merged static draws so they can be pushed by the goat).
@@ -2979,7 +3145,10 @@ function renderFrame(dt) {
     gl.bindTexture(gl.TEXTURE_2D, textures.goat_diff);
     if (goatRig) {
       const gc = g.clip || 'Idle';
-      goatRig.update(dt, gc, FALL_BLEND[gc] ?? 0.12);
+      // Goat_AnimTree UDKAnimBlendBySpeed sprintBlendNode MinSpeed 500, MaxSpeed 554.
+      const spd = state.goat.speed || 0;
+      const sprintW = Math.max(0, Math.min(1, (spd - 500) / (554 - 500)));
+      goatRig.update(dt, gc, FALL_BLEND[gc] ?? 0.12, sprintW);
       if (state.ragdollCtl && state.ragdollCtl.active) applyRagdollPose();
       gl.useProgram(goatProg);
       gl.uniformMatrix4fv(U.goat.vp, false, viewProj);
@@ -3080,6 +3249,12 @@ async function init() {
   ]);
   textures.lm_avg = lmAtlases[0];
   textures.lm_dir = lmAtlases[1];
+  // Authentic UE3 reflection cubemaps (2x3 face atlases, no vertical flip: D3D face layout)
+  const cubeTex = await Promise.all([
+    loadTexture('assets/tex/Level_02_cube.webp', [128,128,128,255], 0.0, false, true),
+    loadTexture('assets/tex/Metal_TexCube_02_cube.webp', [128,128,128,255], 0.0, false, true),
+  ]);
+  textures.cube = { Level_02: cubeTex[0], Metal_TexCube_02: cubeTex[1] };
   state.lmAtlasNoMip = true;
   // Real authored prop actors become the dynamic physics bodies before merged
   // static draws are built, so their static copies are excluded (no duplicates).
@@ -3314,6 +3489,18 @@ async function init() {
       scheduled: a.scheduled || 0, buffers: a.buffers ? a.buffers.size : 0,
     };
   };
+  window.__glassInfo = () => {
+    const trans = staticDraws.filter(d => d.translucent);
+    const refl = staticDraws.filter(d => !d.translucent && d.reflTex);
+    return {
+      translucentDraws: trans.length,
+      alphas: trans.map(d => +(+d.opacity).toFixed(3)),
+      translucentRefl: trans.filter(d => !!d.reflTex).length,
+      cubeTextures: !!(textures.cube && textures.cube.Level_02 && textures.cube.Metal_TexCube_02),
+      meshes: [...new Set(scene.header.actors.filter(a => (a.mats || []).some(m => m.blend === 'BLEND_Translucent')).map(a => a.mesh))],
+      opaqueReflectionDraws: refl.length,
+    };
+  };
   window.__parityInfo = () => ({
     padCount: padList.length,
     uniquePadTextures: state.padTexturesUnique || 0,
@@ -3355,6 +3542,9 @@ async function init() {
       root: root ? { position: [root.position.x, root.position.y, root.position.z], velocity: [root.velocity.x, root.velocity.y, root.velocity.z], speed: root.velocity.length() } : null,
       rules: { minRagdollTimeSeconds: ctl.rules.minRagdollTimeSeconds, standUpThresholdVelocity: ctl.rules.standUpThresholdVelocity, ragdollLandSpeed: ctl.rules.ragdollLandSpeed, gravity: 750, friction: 3.5 },
       events: state.ragdollEvents.slice(-12),
+      manualLaunch: state.ragdollLaunch,
+      airControl: state.ragdollControl ? { frames: state.ragdollControl.frames, applied: state.ragdollControl.applied, lastDv: state.ragdollControl.lastDv, lastDir: state.ragdollControl.lastDir, accel: RAGDOLL_AIR_CONTROL_ACCEL, yaw: state.ragdollControl.yaw } : null,
+      launchRules: { speed: RAGDOLL_LAUNCH_SPEED, up: RAGDOLL_LAUNCH_UP, airControlAccel: RAGDOLL_AIR_CONTROL_ACCEL },
       counts: ctl.counters,
       bones: d.bones.length,
       bodySample: d.bones.slice(0, 3).map(b => ({ bone: b.bone, mass: b.mass, pos: b.position })),
@@ -3382,6 +3572,14 @@ async function init() {
     },
     transitions: state.fallTransitions.slice(-24),
     skinned: goatRig ? Array.from(goatRig.skinned) : [],
+  });
+  window.__gaitInfo = () => ({
+    clip: goatRig ? goatRig.clip : null,
+    sprintBlend: goatRig ? +goatRig.sprintBlend.toFixed(4) : 0,
+    runTime: goatRig ? +goatRig.runTime.toFixed(4) : 0,
+    sprintTime: goatRig ? +goatRig.sprintTime.toFixed(4) : 0,
+    speed: +state.goat.speed.toFixed(1),
+    blendMin: 500, blendMax: 554,
   });
 
   window.__debugGL = () => ({ bonesLoc0: gl.getUniformLocation(dancerProg,'uBones[0]'), bonesLocBase: gl.getUniformLocation(dancerProg,'uBones'), bonesLoc42: gl.getUniformLocation(dancerProg,'uBones[42]'), storedNull: U.dancer.bones===null, err: gl.getError(), dancerTex: !!(dancer && dancer.tex), vao: !!(dancer && dancer.vao), count: dancer && dancer.count });
