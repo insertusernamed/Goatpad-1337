@@ -2152,7 +2152,12 @@ function createRagdollController({ data, skeleton, collision, options = {} }) {
     const root = rootBody();
     groundCheckedAt = elapsed;
     if (!root) return (groundDistance = Infinity);
-    const position = root.origin(scratchVector);
+    // Trace from the solved root body centre (the pawn Location synced by
+    // syncPawn), not the rotated bind-pose body-frame origin(): on cushion
+    // edges the origin() offset (centerOfMassLocal rotated) lands outside the
+    // support shape and reads 300/inAir, refusing StandUp while the goat rests
+    // visibly on the sofa. Fixed to match pawn Location semantics.
+    const position = root.position;
     // `GetCollisionExtent() * 0.75`, every axis set to X.
     const extent = GROUND_TRACE_EXTENT * (options.playerRadius ?? 25);
     const offsetZ = extent + GROUND_TRACE_OFFSET;
@@ -2186,7 +2191,7 @@ function createRagdollController({ data, skeleton, collision, options = {} }) {
   function resolveStandUpLocation() {
     const root = rootBody();
     if (!root) return null;
-    const origin = root.origin(scratchVector);
+    const origin = root.position;
     const radius = options.playerRadius ?? 25;
     const halfHeight = options.playerHalfHeight ?? 46;
     const half = new THREE.Vector3(radius, halfHeight, radius);

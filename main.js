@@ -1183,22 +1183,30 @@ function buildRagdollCollision() {
       if (px + rb < triBB[bi] || px - rb > triBB[bi+3] ||
           pz + rb < triBB[bi+2] || pz - rb > triBB[bi+5]) continue;
       const s0 = (px - tris[ti]) * Nx + (py - tris[ti+1]) * Ny + (pz - tris[ti+2]) * Nz;
-      if (s0 > rb) continue;
+      // Distance from the sphere centre to the triangle's plane is |s0|; if
+      // that exceeds the radius it cannot touch the triangle from either side.
+      // (Only checking s0 > rb let spheres below a floor/table top through to
+      // a signed-distance penetration of thousands of units, which ejected a
+      // ragdoll resting on a chair under Desk_01 straight up onto the table.)
+      if (Math.abs(s0) > rb) continue;
       closestOnTri(px, py, pz, tris[ti],tris[ti+1],tris[ti+2], tris[ti+3],tris[ti+4],tris[ti+5], tris[ti+6],tris[ti+7],tris[ti+8], triOut);
       const dx = px - triOut[0], dy = py - triOut[1], dz = pz - triOut[2];
       const d2 = dx*dx + dy*dy + dz*dz;
       const dist = Math.sqrt(d2);
-      // signed distance of the closest point from the oriented surface plane
+      // Plane-distance of the sphere centre; the closest point lies on the
+      // triangle plane so this equals the signed distance of the centre.
       const signed = (px - triOut[0]) * Nx + (py - triOut[1]) * Ny + (pz - triOut[2]) * Nz;
       const face = dist < 1e-6 || Math.abs(Math.abs(signed) - dist) < 0.02 * Math.max(1, dist);
       let nx, ny, nz, depth;
       if (face) {
-        // face contact: push out along the surface normal; below a floor/ramp
-        // triangle (signed < 0) still pushes up, never through the ground
-        nx = Nx; ny = Ny; nz = Nz; depth = radius - signed;
+        // Face contact is two-sided: the normal always faces the sphere centre
+        // and penetration uses the unsigned plane distance. This lets a sphere
+        // hit a floor from above or a table/slab from below without the sign of
+        // the authored normal inflating depth by the whole plane offset.
+        const sgn = signed < 0 ? -1 : 1;
+        nx = Nx * sgn; ny = Ny * sgn; nz = Nz * sgn;
+        depth = radius - Math.abs(signed);
         if (!(depth > 0)) continue;
-      } else if (Math.abs(Ny) > 0.5 && signed < 0) {
-        nx = Nx; ny = Ny; nz = Nz; depth = radius - signed;
       } else {
         if (d2 > rb * rb) continue;
         nx = dx/dist; ny = dy/dist; nz = dz/dist; depth = radius - dist;
