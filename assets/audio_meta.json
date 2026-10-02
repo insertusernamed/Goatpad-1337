@@ -1,0 +1,514 @@
+{
+ "11": {
+  "cue": "1A",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "12": {
+  "cue": "1B",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "13": {
+  "cue": "1C",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "14": {
+  "cue": "1D",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "15": {
+  "cue": "1E",
+  "duration": 10000,
+  "beats": 10000,
+  "volume": 1,
+  "loop": true,
+  "firstNode": "SoundNodeLooping"
+ },
+ "16": {
+  "cue": "1F",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "17": {
+  "cue": "1G",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "18": {
+  "cue": "1H",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "21": {
+  "cue": "2A",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "22": {
+  "cue": "2B",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "23": {
+  "cue": "2C",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "24": {
+  "cue": "2D",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "25": {
+  "cue": "2E",
+  "duration": 10000,
+  "beats": 10000,
+  "volume": 1,
+  "loop": true,
+  "firstNode": "SoundNodeLooping"
+ },
+ "26": {
+  "cue": "2F",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "27": {
+  "cue": "2G",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "28": {
+  "cue": "2H",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "31": {
+  "cue": "3A",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "32": {
+  "cue": "3B",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "33": {
+  "cue": "3C",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "34": {
+  "cue": "3D",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "35": {
+  "cue": "3E",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "36": {
+  "cue": "3F",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "37": {
+  "cue": "3G",
+  "duration": 3.4782767295837402,
+  "beats": 4,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "38": {
+  "cue": "3H",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 0.45,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "41": {
+  "cue": "4A",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "42": {
+  "cue": "4B",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.65,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "43": {
+  "cue": "4C",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.65,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "44": {
+  "cue": "4D",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "45": {
+  "cue": "4E",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "46": {
+  "cue": "4F",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "47": {
+  "cue": "4G",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "48": {
+  "cue": "4H",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "51": {
+  "cue": "5A",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "52": {
+  "cue": "5B",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "53": {
+  "cue": "5C",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.6,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "54": {
+  "cue": "5D",
+  "duration": 27.82607650756836,
+  "beats": 32,
+  "volume": 0.65,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "55": {
+  "cue": "5E",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "56": {
+  "cue": "5F",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.65,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "57": {
+  "cue": "5G",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 0.6,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "58": {
+  "cue": "5H",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "61": {
+  "cue": "6A",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "62": {
+  "cue": "6B",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "63": {
+  "cue": "6C",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.5,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "64": {
+  "cue": "6D",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "65": {
+  "cue": "6E",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.65,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "66": {
+  "cue": "6F",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.6,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "67": {
+  "cue": "6G",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 0.45,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "68": {
+  "cue": "6H",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "71": {
+  "cue": "7A",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "72": {
+  "cue": "7B",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 0.6,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "73": {
+  "cue": "7C",
+  "duration": 27.826099395751953,
+  "beats": 32,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "74": {
+  "cue": "7D",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "75": {
+  "cue": "7E",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "76": {
+  "cue": "7F",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.55,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "77": {
+  "cue": "7G",
+  "duration": 3.4782767295837402,
+  "beats": 4,
+  "volume": 0.55,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "78": {
+  "cue": "7H",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.4,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "81": {
+  "cue": "8A",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "82": {
+  "cue": "8B",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.6,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "83": {
+  "cue": "8C",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.6,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "84": {
+  "cue": "8D",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.65,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "85": {
+  "cue": "8E",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 1,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "86": {
+  "cue": "8F",
+  "duration": 13.913061141967773,
+  "beats": 16,
+  "volume": 0.5,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "87": {
+  "cue": "8G",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 0.35,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ },
+ "88": {
+  "cue": "8H",
+  "duration": 6.956530570983887,
+  "beats": 8,
+  "volume": 0.35,
+  "loop": false,
+  "firstNode": "SoundNodeWave"
+ }
+}

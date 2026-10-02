@@ -126,6 +126,7 @@ layout(location=6) in vec4 aTan;
 layout(location=7) in vec4 aCell;
 uniform mat4 uVP;
 uniform mat4 uModel;
+uniform vec3 uCamPos;
 out vec3 vNorm;
 out vec2 vUv;
 out vec3 vWorldPos;
@@ -151,7 +152,9 @@ void main() {
   wT = dot(wT, wT) > 1e-8 ? normalize(wT) : vec3(0.0);
   vTangent = wT;
   vBitangent = cross(wN, wT) * aTan.w;
-  gl_Position = uVP * wp;
+  // Camera-relative clip-space transform: subtract the eye before applying the
+  // rotation-only view/projection, avoiding fp32 cancellation at large world coords.
+  gl_Position = uVP * vec4(wp.xyz - uCamPos, 1.0);
 }`;
 const basicFS = `#version 300 es
 #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -273,6 +276,7 @@ layout(location=4) in vec3 iScl;
 layout(location=5) in vec4 iColor;   // rgb = tint*brightness, a = mode (0 base, 1 lit)
 layout(location=6) in vec4 iParams;  // x=channel, y=contrast, z=text index, w=glow
 uniform mat4 uVP;
+uniform vec3 uCamPos;
 out vec2 vUv;
 out vec4 vColor;
 out vec4 vParams;
@@ -281,7 +285,7 @@ void main() {
   vUv = aUv;
   vColor = iColor;
   vParams = iParams;
-  gl_Position = uVP * vec4(wp, 1.0);
+  gl_Position = uVP * vec4(wp - uCamPos, 1.0);
 }`;
 const padFS = `#version 300 es
 precision highp float;
@@ -320,6 +324,7 @@ layout(location=3) in vec4 aSkinIdx;
 layout(location=4) in vec4 aSkinW;
 uniform mat4 uVP;
 uniform mat4 uModel;
+uniform vec3 uCamPos;
 uniform mat4 uBones[43];
 out vec2 vUv;
 out vec3 vNorm;
@@ -332,7 +337,7 @@ void main() {
   vec4 wp = uModel * lp;
   vNorm = mat3(uModel) * mat3(S) * aNorm;
   vUv = vec2(aUv.x, 1.0 - aUv.y);
-  gl_Position = uVP * wp;
+  gl_Position = uVP * vec4(wp.xyz - uCamPos, 1.0);
 }`;
 const dancerFS = `#version 300 es
 #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -361,6 +366,7 @@ layout(location=3) in vec4 aSkinIdx;
 layout(location=4) in vec4 aSkinW;
 uniform mat4 uVP;
 uniform mat4 uModel;
+uniform vec3 uCamPos;
 uniform mat4 uBones[34];
 out vec2 vUv;
 out vec3 vNorm;
@@ -373,7 +379,7 @@ void main() {
   vec4 wp = uModel * lp;
   vNorm = mat3(uModel) * mat3(S) * aNorm;
   vUv = vec2(aUv.x, 1.0 - aUv.y);
-  gl_Position = uVP * wp;
+  gl_Position = uVP * vec4(wp.xyz - uCamPos, 1.0);
 }`;
 const goatFS = `#version 300 es
 #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -415,16 +421,19 @@ const U = {
     vp: gl.getUniformLocation(padProg, 'uVP'), base: gl.getUniformLocation(padProg, 'uBase'),
     text0: gl.getUniformLocation(padProg, 'uText0'), text1: gl.getUniformLocation(padProg, 'uText1'),
     pulse: gl.getUniformLocation(padProg, 'uPulse'),
+    camPos: gl.getUniformLocation(padProg, 'uCamPos'),
   },
   dancer: {
     vp: gl.getUniformLocation(dancerProg, 'uVP'), model: gl.getUniformLocation(dancerProg, 'uModel'),
     bones: gl.getUniformLocation(dancerProg, 'uBones[0]'), tex: gl.getUniformLocation(dancerProg, 'uTex'),
     light: gl.getUniformLocation(dancerProg, 'uLightDir'),
+    camPos: gl.getUniformLocation(dancerProg, 'uCamPos'),
   },
   goat: {
     vp: gl.getUniformLocation(goatProg, 'uVP'), model: gl.getUniformLocation(goatProg, 'uModel'),
     bones: gl.getUniformLocation(goatProg, 'uBones[0]'), tex: gl.getUniformLocation(goatProg, 'uTex'),
     color: gl.getUniformLocation(goatProg, 'uColor'),
+    camPos: gl.getUniformLocation(goatProg, 'uCamPos'),
   },
 };
 
@@ -529,7 +538,8 @@ const state = {
   thermosCycle: 0,
   transportLog: [],
   ledOverlayDraws: [],
-  goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, vx: 0, vz: 0, grounded: true, yaw: 0, onPad: null, clip: 'Idle', speed: 0 },
+  goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, vx: 0, vz: 0, grounded: true, yaw: 0, onPad: null, clip: 'Idle', speed: 0, wallRun: false, wrNx: 0, wrNz: 0, wrTime: 0, wrAimX: 0, wrAimY: 0, wrLean: 0, wallTop: 0, readyToWallRun: true },
+  wallContact: null, wallRunCooldown: 0, wallRunEvents: [], wallRunJumps: 0,
   groundSpeedForward: 500,
   landRemain: 0,
   airStart: null,
@@ -544,7 +554,7 @@ const state = {
   hfov: 70 * Math.PI / 180,
   aspect: 1280 / 720,
   vfov: 2 * Math.atan(Math.tan(35 * Math.PI / 180) * 720 / 1280),
-  audio: { ctx: null, master: null, buffers: new Map(), loading: new Set(), voices: 0, scheduled: 0, unlocked: false },
+  audio: { ctx: null, master: null, buffers: new Map(), loading: new Set(), voices: 0, scheduled: 0, unlocked: false, meta: null, colEnd: [], colSource: [], colKey: [] },
   renderer: '',
   audioRms: {},
   physicsBodies: 4,
@@ -876,16 +886,14 @@ function ensureAudio() {
   state.audio.unlocked = true;
   state.audio.colEnd = new Array(8).fill(0);
   state.audio.colSource = new Array(8).fill(null);
+  state.audio.colKey = new Array(8).fill(null);
   state.audio.columnLog = [];
   state.audio.selectionLog = [];
   state.audio.columnScheduled = 0;
   state.audio.columnSkipped = 0;
   state.audio.columnPending = 0;
   state.audio.cycle = 0;
-  // Column steps are scheduled against the same wall clock that drives the visual
-  // thermos indicators (state.transportStart + k * 0.8700000047683716 s).
-  state.audio.nextStepIdx = undefined;
-  state.audio.timer = setInterval(() => schedulerTick(), 80);
+  state.audio.timer = setInterval(() => schedulerTick(), 50);
   ctx.resume().catch(() => {});
   // The level's own default selection (cooked PlayerStart_2 sits in the spawn
   // column, pad 76) and any currently selected pads are the first sounds of a
@@ -922,7 +930,7 @@ function loadPadBuffer(p) {
   return fetch(`assets/audio/${p.audioKey}.ogg`)
     .then(r => { if (!r.ok) throw new Error('audio ' + r.status); return r.arrayBuffer(); })
     .then(buf => decCtx.decodeAudioData(buf))
-    .then(decoded => { a.buffers.set(p.audioKey, decoded); })
+    .then(decoded => { a.buffers.set(p.audioKey, decoded); if (a.ctx && a.ctx.state === 'running') schedulerTick(); })
     .catch(err => { console.warn('audio load failed', p.audioKey, err); })
     .finally(() => a.loading.delete(p.audioKey));
 }
@@ -946,10 +954,24 @@ function startAudioPrefetch() {
   };
   setTimeout(pump, 250);
 }
-function playBufferAt(buffer, time, gainScale = 0.7) {
+function audioMetaFor(key, buffer) {
+  const meta = state.audio.meta && state.audio.meta[key];
+  if (meta && meta.duration > 0 && meta.duration < 9999) return meta;
+  return {
+    duration: buffer ? buffer.duration : 0,
+    volume: meta ? meta.volume : 1,
+    loop: !!(meta && meta.loop),
+  };
+}
+function playBufferAt(buffer, time, gainScale = 0.7, loopFlag = false) {
   const ctx = state.audio.ctx;
   const src = ctx.createBufferSource();
   src.buffer = buffer;
+  if (loopFlag) {
+    src.loop = true;
+    src.loopStart = 0;
+    src.loopEnd = buffer.duration;
+  }
   if (Math.abs(gainScale - 0.65) < 0.1 && state.audio.padGain) {
     src.connect(state.audio.padGain);
   } else {
@@ -961,12 +983,60 @@ function playBufferAt(buffer, time, gainScale = 0.7) {
   state.audio.scheduled++;
   return src;
 }
-function stopColumnVoice(col) {
+function stopColumnVoice(col, when) {
   const a = state.audio;
   if (!a || !a.colSource) return;
   const s = a.colSource[col];
-  if (s) { try { s.stop(); } catch {} a.colSource[col] = null; }
+  if (s) {
+    try { if (when !== undefined) s.stop(when); else s.stop(); } catch {}
+    a.colSource[col] = null;
+  }
   if (a.colEnd) a.colEnd[col] = 0;
+  if (a.colKey) a.colKey[col] = null;
+}
+// Base-game Kismet loops each selected column cue continuously (the C<N>Loop
+// SoundCue): Kismet polls `cN != CNOld` every tick, sends Stop to the column's
+// PlaySound node, and its Stopped output selects the new row's SoundCue for
+// C<N>Loop then fires Play. A played cue's Finished output resets CNOld to 0,
+// so the next poll restarts the same cue; 1E/2E are authored as SoundNodeLooping
+// (infinite loop) while the rest restart at their exact cooked SoundCue Duration.
+// Playback is NOT gated on the thermos step (the 7 SeqAct_Delay nodes only drive
+// the Thermos_02 visual overlay).
+function startColumnCue(col, p, when, reason) {
+  const a = state.audio;
+  if (!a || !a.ctx || !p) return false;
+  const buf = a.buffers.get(p.audioKey);
+  if (!buf) {
+    loadPadBuffer(p);
+    if (!a.columnLog) a.columnLog = [];
+    if (a.colKey[col] !== p.audioKey + ':pending') {
+      a.colKey[col] = p.audioKey + ':pending';
+      a.columnPending = (a.columnPending || 0) + 1;
+      a.columnLog.push({ t: +when.toFixed(3), col, key: p.audioKey, action: 'pending-decode' });
+      if (a.columnLog.length > 200) a.columnLog.shift();
+    }
+    return false;
+  }
+  const meta = audioMetaFor(p.audioKey, buf);
+  const prev = a.colSource[col];
+  if (prev) { try { prev.stop(when); } catch {} }
+  const gain = 0.6 * (meta.volume || 1);
+  const src = playBufferAt(buf, when, gain, meta.loop);
+  a.colSource[col] = src;
+  a.colKey[col] = p.audioKey;
+  const dur = meta.duration > 0 && meta.duration < 9999 ? meta.duration : buf.duration;
+  a.colEnd[col] = meta.loop ? Infinity : when + dur;
+  a.columnScheduled = (a.columnScheduled || 0) + 1;
+  if (!a.columnLog) a.columnLog = [];
+  const BEAT = 0.8700000047683716;
+  a.columnLog.push({
+    t: +when.toFixed(3), col, key: p.audioKey,
+    beats: Math.round(dur / BEAT), cycles: +(dur / (BEAT * 8)).toFixed(2),
+    volume: +(meta.volume || 1).toFixed(2),
+    action: reason === 'select' ? 'play-immediate' : (reason === 'loop' ? 'loop' : 'play'),
+  });
+  if (a.columnLog.length > 200) a.columnLog.shift();
+  return true;
 }
 function sampleAudioRmsOnce() {
   const a = state.audio;
@@ -977,19 +1047,24 @@ function sampleAudioRmsOnce() {
   for (let i = 0; i < b.length; i++) sum += b[i] * b[i];
   return Math.sqrt(sum / b.length);
 }
-// Base-game Kismet: a pad press only selects the radio-column row and fires the
-// column's Stop node (silencing the old cue). The new cue is NOT played on press;
-// it resolves to the CxLoop slot and plays when that column's thermos transport
-// step arrives in schedulerTick().
+// Base-game Kismet: a pad touch updates cN; the polled Stop->Stopped chain fires
+// immediately on the next tick, stopping the old column voice and starting the
+// new C<N>Loop cue at once (no thermos-step gate).
 function stageColumnSelection(p, source) {
   const a = state.audio;
+  const stoppedOld = !!(a.colSource && a.colSource[p.gv]);
   stopColumnVoice(p.gv);
   if (!a.selectionLog) a.selectionLog = [];
   a.selectionLog.push({
     t: a.ctx ? +a.ctx.currentTime.toFixed(3) : +(performance.now() / 1000).toFixed(3),
-    col: p.gv, key: p.audioKey, source: source || '', action: 'stage-stop-old',
+    col: p.gv, key: p.audioKey, source: source || '', action: stoppedOld ? 'stop-old' : 'stage',
   });
   if (a.selectionLog.length > 128) a.selectionLog.shift();
+  // Start immediately when the AudioContext is live; if it is not unlocked yet
+  // (or the buffer is still decoding), schedulerTick starts it on the next tick.
+  if (a.ctx && a.ctx.state === 'running' && a.buffers.has(p.audioKey)) {
+    startColumnCue(p.gv, p, a.ctx.currentTime + 0.005, 'select');
+  }
 }
 // Authored Goatpad shortAudio set (from the 1337 soundboard / launchpad.js transport):
 // plays on every other 8-beat cycle; all selected pads play on the alternating cycle.
@@ -1034,66 +1109,30 @@ function triggerPadByIndex(i, source) {
 function schedulerTick() {
   const a = state.audio;
   if (!a.ctx || a.ctx.state !== 'running') return;
-  // Authored Kismet launchpad transport (mined from Level_MMO_Launchpad.goat):
-  // SeqVar_Float_1 = 0.8700000047683716 s (69 BPM) drives the 8 SeqAct_Delay nodes
-  // that reveal the 8 Thermos_02 BassLit column indicators in sequence. Each
-  // column's selected pad SoundCue (C<col>Loop, e.g. 5A..5H for gridV=4) plays
-  // once for its authored length (4/8/16/32 beats) when its thermos circle lights.
-  // If a previous 2x/4x cue is still sounding at the next column step it is not
-  // retriggered (skip); shorter cues finish and leave authored silence until the
-  // next whole-board cycle. Selection changes do Stop -> Play on that column.
-  const BEAT = 0.8700000047683716;
-  const BEAT_MS = BEAT * 1000;
+  // Authentic Kismet column loops (see startColumnCue): selected columns play
+  // immediately and restart at their cooked SoundCue Duration; 4-beat/8-beat/
+  // 16-beat/32-beat cues are continuous loops, not thermos-step triggers.
   if (!a.colEnd) a.colEnd = new Array(8).fill(0);
   if (!a.colSource) a.colSource = new Array(8).fill(null);
+  if (!a.colKey) a.colKey = new Array(8).fill(null);
   if (!a.columnLog) a.columnLog = [];
-  const nowPerf = performance.now();
-  const curIdx = Math.floor(Math.max(0, nowPerf - state.transportStart) / BEAT_MS);
-  // The next boundary (curIdx+1) is where the visual thermosStep advances to
-  // (curIdx+1)%8. Schedule every boundary in the next 180 ms at its exact wall
-  // time converted to AudioContext time, so the cue starts when its circle lights.
-  let nextIdx = a.nextStepIdx;
-  if (nextIdx === undefined || nextIdx <= curIdx) nextIdx = curIdx + 1;
-  const boundaryT = (idx) => state.transportStart + idx * BEAT_MS;
-  while (boundaryT(nextIdx) - nowPerf < 180) {
-    const leadMs = boundaryT(nextIdx) - nowPerf;
-    if (leadMs < -120) { nextIdx = curIdx + 1; continue; }
-    const t = a.ctx.currentTime + Math.max(0, leadMs) / 1000;
-    const col = ((nextIdx % 8) + 8) % 8;
-    a.step = col;
-    if ((nextIdx % 8) === 0) a.cycle = (a.cycle || 0) + 1;
-    nextIdx++;
+  const now = a.ctx.currentTime;
+  const horizon = now + 0.20;
+  for (let col = 0; col < 8; col++) {
     let p = null;
     for (const idx of state.active) { const q = padList[idx]; if (q && q.gv === col) { p = q; break; } }
-    if (p) {
-      const buf = a.buffers.get(p.audioKey);
-      // A cue of <= one whole-board cycle (<= 8 beats: 4 or 8 beats) loops at its
-      // column's next thermos step; longer 16/32-beat cues sound once and are
-      // skipped while still ringing (2x / 4x whole-board cycles).
-      const isShort = !!buf && buf.duration <= 8 * BEAT * 1.05;
-      const canPlay = isShort || (a.colEnd[col] || 0) <= t + 0.005;
-      if (buf && canPlay) {
-        const prev = a.colSource[col];
-        if (prev) { try { prev.stop(t); } catch {} }
-        a.colSource[col] = playBufferAt(buf, t, 0.6);
-        a.colEnd[col] = t + buf.duration;
-        a.columnScheduled = (a.columnScheduled || 0) + 1;
-        a.columnLog.push({ t: +t.toFixed(3), col, key: p.audioKey, beats: Math.round(buf.duration / BEAT), cycles: +(buf.duration / (BEAT * 8)).toFixed(2), action: isShort ? 'play-loop' : 'play' });
-      } else if (buf) {
-        a.columnSkipped = (a.columnSkipped || 0) + 1;
-        a.columnLog.push({ t: +t.toFixed(3), col, key: p.audioKey, action: 'skip-still-sounding', endIn: +(a.colEnd[col] - t).toFixed(3) });
-      } else {
-        // Authentic OGG not decoded yet: never substitute a filler tone. Ask
-        // the loader for the real cue (priority) and log the pending step; the
-        // transport will play the authored cue at its next column step.
-        loadPadBuffer(p);
-        a.columnPending = (a.columnPending || 0) + 1;
-        a.columnLog.push({ t: +t.toFixed(3), col, key: p.audioKey, action: 'pending-decode' });
-      }
-      if (a.columnLog.length > 160) a.columnLog.shift();
+    if (!p) continue;
+    const buf = a.buffers.get(p.audioKey);
+    if (!buf) { startColumnCue(col, p, now + 0.005, 'play'); continue; }
+    const meta = audioMetaFor(p.audioKey, buf);
+    const keyTag = p.audioKey;
+    if (!a.colSource[col] || a.colKey[col] !== keyTag) {
+      startColumnCue(col, p, now + 0.005, 'play');
+    } else if (!meta.loop && (a.colEnd[col] || 0) <= horizon) {
+      const when = Math.max(a.colEnd[col] || now, now + 0.005);
+      startColumnCue(col, p, when, 'loop');
     }
   }
-  a.nextStepIdx = nextIdx;
 }
 
 // ---------- input ----------
@@ -1518,7 +1557,7 @@ window.addEventListener('keydown', (e) => {
       state.inputEvents.push({ type: 'ragdoll-jump-attempt', active: state.ragdollCtl.active, t: performance.now() });
     } else {
       recordPerfectLandingAttempt(state.goat);
-      if (state.goat.grounded && state.goat.y <= 0.01) state.jumpQueued = true;
+      if ((state.goat.grounded && state.goat.y <= 0.01) || state.goat.wallRun) state.jumpQueued = true;
     }
   }
   state.keyDown.add(e.code);
@@ -1645,7 +1684,7 @@ function setupTouchControls() {
       state.keyDown.add('Space');
       if (!(state.ragdollCtl && state.ragdollCtl.active)) {
         recordPerfectLandingAttempt(state.goat);
-        if (state.goat.grounded && state.goat.y <= 0.01) state.jumpQueued = true;
+        if ((state.goat.grounded && state.goat.y <= 0.01) || state.goat.wallRun) state.jumpQueued = true;
       }
       jump.classList.add('held');
       state.inputEvents.push({ type: 'touch-jump', t: performance.now() });
@@ -1738,6 +1777,12 @@ function parseCollision(ab) {
       y0: dv.getFloat32(o + 32, true), y1: dv.getFloat32(o + 36, true),
     });
   }
+  let nHulls = 0, nHullTris = 0;
+  const hullOff = off + nBoxes * 40;
+  if (ab.byteLength >= hullOff + 8) {
+    nHulls = dv.getUint32(hullOff, true);
+    nHullTris = dv.getUint32(hullOff + 4, true);
+  }
   // Per-triangle bounds + unit normals for support, pawn blocking, camera
   // collision and ragdoll sphere contacts, plus an XZ spatial grid (512-unit
   // cells) so each query only visits nearby map triangles.
@@ -1770,7 +1815,7 @@ function parseCollision(ab) {
   }
   let nWallTris = 0;
   for (let ti = 0; ti < nTris; ti++) if (Math.abs(triNormals[ti*3+1]) < 0.6) nWallTris++;
-  return { tris, boxes, nTris, nBoxes, nWallTris, triBounds, triNormals, grid: { CELL, cells, largeTris },
+  return { tris, boxes, nTris, nBoxes, nHulls, nHullTris, nWallTris, triBounds, triNormals, grid: { CELL, cells, largeTris },
     candList: [], candStamp: new Int32Array(nTris), queryId: 0 };
 }
 // Collect triangle indices whose grid cells overlap the XZ box. Results are
@@ -1845,9 +1890,43 @@ const PAWN_RADIUS = 25, PAWN_HEIGHT = 130, STEP_UP = 70;
 function resolveWorldXZ(obj, feetY) {
   const c = state.collision;
   if (!c) return;
+  if (obj === state.goat) state.wallContact = null;
   let x = obj.x, z = obj.z;
   const topLimit = feetY + STEP_UP;
   const head = feetY + PAWN_HEIGHT;
+  const noteContact = (nx, nz, ny, top, pen, kind) => {
+    if (obj !== state.goat) return;
+    if (top <= feetY + 40) return;
+    if (kind === 'tri') {
+      // A wall is triangulated in vertical panels; the contacted triangle's
+      // own top is only one panel edge. Scan the local 512-unit grid cells for
+      // aligned wall triangles and take the real surface top so the
+      // mMaxStepOverWallBump/top transition is not triggered by a low sill.
+      const g = c.grid;
+      if (g) {
+        const CELL = g.CELL, ix = Math.floor(x / CELL), iz = Math.floor(z / CELL);
+        let bestTop = top;
+        for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+          const arr = g.cells.get((ix + dx + 32768) * 65536 + (iz + dz + 32768));
+          if (!arr) continue;
+          for (let k = 0; k < arr.length; k++) {
+            const ti = arr[k];
+            const tnx = c.triNormals[ti * 3], tny = c.triNormals[ti * 3 + 1], tnz = c.triNormals[ti * 3 + 2];
+            if (Math.abs(tny) >= 0.5) continue;
+            if (tnx * nx + tnz * nz < 0.8) continue;
+            const bb = ti * 6;
+            if (c.triBounds[bb + 3] < x - 120 || c.triBounds[bb] > x + 120 ||
+                c.triBounds[bb + 5] < z - 120 || c.triBounds[bb + 2] > z + 120) continue;
+            const ty = c.triBounds[bb + 4];
+            if (ty > bestTop) bestTop = ty;
+          }
+        }
+        top = bestTop;
+      }
+    }
+    const prev = state.wallContact;
+    if (!prev || pen > prev.pen) state.wallContact = { nx, nz, ny, top, pen, kind };
+  };
   for (let iter = 0; iter < 3; iter++) {
     let pushed = false;
     for (const o of c.boxes) {
@@ -1872,8 +1951,11 @@ function resolveWorldXZ(obj, feetY) {
         else { pu = 0; pv = v >= 0 ? 1 : -1; pen = pvIn + PAWN_RADIUS; }
       }
       // local push (pu along axis A, pv along axis B) -> world xz
-      x += (pu * o.axx + pv * o.bxx) * pen;
-      z += (pu * o.axz + pv * o.bxz) * pen;
+      const wnx = pu * o.axx + pv * o.bxx, wnz = pu * o.axz + pv * o.bxz;
+      x += wnx * pen;
+      z += wnz * pen;
+      const wl = Math.hypot(wnx, wnz) || 1;
+      noteContact(wnx / wl, wnz / wl, 0, o.y1, pen, 'box');
       state.collisionHits++;
       pushed = true;
     }
@@ -1940,6 +2022,7 @@ function resolveWorldXZ(obj, feetY) {
         pnx = dx / d; pnz = dz / d; pen = PAWN_RADIUS - d;
       }
       x += pnx * pen; z += pnz * pen;
+      noteContact(pnx, pnz, Math.abs(nrm[ti*3+1]), tb[bi+4], pen, 'tri');
       if (obj.vx !== undefined) {
         const vn = obj.vx * pnx + obj.vz * pnz;
         if (vn < 0) { obj.vx -= vn * pnx; obj.vz -= vn * pnz; }
@@ -2074,6 +2157,27 @@ const JUMP_Z = 650, GRAVITY_Z = 750, PAWN_GRAVITY_Z = 2 * GRAVITY_Z, TERMINAL_VE
 const WALK_SPEED = 500, SPRINT_SPEED = 1200, GROUND_ACCEL = 1175, REVERSE_ACCEL = 425;
 const AIR_CONTROL = 0.4, AIR_ACCEL = GROUND_ACCEL * AIR_CONTROL, AIR_SPEED = 2000;
 const GROUND_FRICTION = 8, SLOW_VELOCITY = 10;
+// Base-game wall run constants mined from shipped defaults (Dashboard 3d/goat.meta.json
+// source package GoatGame.u Default__GGGoat / Default__Pawn):
+//   GGGoat: mCanWallRun=true, mTresholdWallRunDot=0, mWallRunSpeed=750,
+//           mWallJumpZ=1000, mMinWallRunZ=-100
+//   Pawn:   mMaxRunnableWallZ=0.8, mMinRunnableWallZ=-0.1, mMaxWallRunDot=0.25,
+//           mWallRunZ=300, mWallRunBoostZ=200, mMaxStepOverWallBump=20,
+//           mMinStepOverWallDot=0.707
+// Goat_AnimTree export 15397: PHYS_WallRun branch is AnimNodeAimOffset
+// "WallRunLeanNode" (object 15151) whose Input is the looping `Sprint` sequence
+// (export 22823), NOT the 2-frame WallRunUp/Down/L/R sequences (which are not
+// wired into the tree); GGGoat.UpdateWallRunLean drives Aim from
+// pawnForward/pawnLeft dot Normal2D(Floor): Aim=(wallLeftDot, -wallForwardDot),
+// clamped Aim.Y>=0 when !mCanWallWalk. Landing clears mReadyToWallRun; bounce
+// sets it true. We set it on DoJump so wall running triggers from a jump into a
+// wall, and exit on wall loss/top/timeout or Space wall-jump (mWallJumpZ 1000).
+const WALLRUN = {
+  minNormalZ: -0.1, maxNormalZ: 0.8,
+  minWallRunZ: -100, maxWallRunDot: 0.25, thresholdWallRunDot: 0,
+  runSpeed: 750, wallRunZ: 300, wallRunBoostZ: 200, wallJumpZ: 1000,
+  maxTime: 1.0, minApproach: 90, cooldown: 0.12,
+};
 // Mined from the shipped script text (GoatGame/Content/Script/GoatGame.u):
 // GGPlayerControllerGame.UpdateRotation turns the pawn with
 // RInterpTo(Rotation, yaw, deltaTime, mPawnTurnInterpSpeed) where cooked
@@ -2159,6 +2263,7 @@ function setGoatClip(g, clip, now) {
 function updateGame(dt) {
   const g = state.goat;
   state.pawnTime += dt;
+  if (state.wallRunCooldown > 0) state.wallRunCooldown = Math.max(0, state.wallRunCooldown - dt);
   let mx = 0, mz = 0;
   let moving = false;
   let moveSpeed = 0;
@@ -2196,7 +2301,39 @@ function updateGame(dt) {
       state.lastInputAt = performance.now();
     }
     const airborne = !g.grounded || g.y > 0.0001;
-    if (!airborne) {
+    // Wall-run jump exit (GGGoat mWallJumpZ 1000) on Space edge while in
+    // PHYS_WallRun. Uses the wall normal pointing away from the wall.
+    if (state.jumpQueued && g.wallRun) {
+      state.jumpQueued = false;
+      const nx = g.wrNx, nz = g.wrNz;
+      g.wallRun = false;
+      g.wrTime = 0;
+      g.readyToWallRun = false;
+      state.wallRunCooldown = WALLRUN.cooldown;
+      g.vy = WALLRUN.wallJumpZ;
+      g.vx = g.vx * 0.25 + nx * WALLRUN.runSpeed * 0.6;
+      g.vz = g.vz * 0.25 + nz * WALLRUN.runSpeed * 0.6;
+      g.grounded = false;
+      state.wallRunJumps++;
+      state.wallRunEvents.push({ t: +performance.now().toFixed(1), type: 'walljump', nx: +nx.toFixed(3), nz: +nz.toFixed(3), x: +g.x.toFixed(1), y: +g.y.toFixed(1), z: +g.z.toFixed(1), vy: +g.vy.toFixed(1) });
+      if (state.wallRunEvents.length > 64) state.wallRunEvents.shift();
+    }
+    if (g.wallRun) {
+      // PHYS_WallRun: stay glued to the wall with a small inward probe, climb at
+      // mWallRunZ (+ mWallRunBoostZ while holding toward the wall), and carry
+      // tangential motion capped at mWallRunSpeed 750.
+      const nx = g.wrNx, nz = g.wrNz;
+      const tx = -nz, tz = nx;
+      const inputIntoWall = mag > 0 ? -(dx * nx + dz * nz) : 0;
+      const inputTangent = mag > 0 ? (dx * tx + dz * tz) : 0;
+      let tanV = g.vx * tx + g.vz * tz;
+      if (Math.abs(inputTangent) > 0.05) tanV += inputTangent * 900 * dt;
+      tanV = Math.max(-WALLRUN.runSpeed, Math.min(WALLRUN.runSpeed, tanV));
+      g.vx = tx * tanV - nx * 110;
+      g.vz = tz * tanV - nz * 110;
+      g.vy = WALLRUN.wallRunZ + (inputIntoWall > 0.05 ? WALLRUN.wallRunBoostZ : 0);
+      g.wrTime += dt;
+    } else if (!airborne) {
       // APawn::physWalking -> CalcVelocity, ported from repo/3d/player.js:
       // while input is held, pull velocity toward the normalized input direction
       // at GroundFriction 8 and add Acceleration 1175 * analog deflection, then
@@ -2240,6 +2377,7 @@ function updateGame(dt) {
       moving = true;
       if (moveSpeed < 620) moveSpeed = 620;
     }
+    const preVx = g.vx, preVz = g.vz;
     // Authored pawn collision: circle radius 25 swept against cooked BodySetup OBBs.
     const curSupport = state.supportTop;
     resolveWorldXZ(g, curSupport + g.y + 17);
@@ -2269,6 +2407,68 @@ function updateGame(dt) {
         g.y = Math.max(0, absH - sup);
       }
     }
+    // GGGoat.CanWallRun: enter PHYS_WallRun on airborne contact with a vertical
+    // wall whose normal.z lies in [mMinRunnableWallZ -0.1, mMaxRunnableWallZ 0.8]
+    // when the pawn approaches into the wall (mMaxWallRunDot 0.25 gate) and
+    // mReadyToWallRun is set. mTresholdWallRunDot 0 allows any positive approach.
+    if (!g.wallRun && !g.grounded && g.readyToWallRun && state.wallContact && state.wallRunCooldown <= 0) {
+      const c = state.wallContact;
+      const approach = -(preVx * c.nx + preVz * c.nz);
+      const hSpeed = Math.hypot(preVx, preVz);
+      const inDot = mag > 0 ? -(dx * c.nx + dz * c.nz) : 0;
+      const ny = c.ny;
+      if (ny >= WALLRUN.minNormalZ && ny <= WALLRUN.maxNormalZ &&
+          approach > WALLRUN.minApproach &&
+          hSpeed > WALLRUN.maxWallRunDot * 200 &&
+          (inDot > WALLRUN.thresholdWallRunDot || approach > 250) &&
+          g.vy > WALLRUN.minWallRunZ) {
+        g.wallRun = true;
+        g.wrNx = c.nx; g.wrNz = c.nz;
+        g.wallTop = c.top;
+        g.wrTime = 0;
+        g.wrLostTime = 0;
+        g.readyToWallRun = false;
+        g.grounded = false;
+        const tx = -c.nz, tz = c.nx;
+        let tanV = preVx * tx + preVz * tz;
+        tanV = Math.max(-WALLRUN.runSpeed, Math.min(WALLRUN.runSpeed, tanV));
+        g.vx = tx * tanV - c.nx * 110;
+        g.vz = tz * tanV - c.nz * 110;
+        g.vy = WALLRUN.wallRunZ + (inDot > 0.05 ? WALLRUN.wallRunBoostZ : 0);
+        state.landRemain = 0;
+        if (state.airStart == null) state.airStart = performance.now();
+        state.wallRunEvents.push({ t: +performance.now().toFixed(1), type: 'enter', nx: +c.nx.toFixed(3), nz: +c.nz.toFixed(3), ny: +c.ny.toFixed(3), kind: c.kind, x: +g.x.toFixed(1), y: +g.y.toFixed(1), z: +g.z.toFixed(1), preVx: +preVx.toFixed(1), preVz: +preVz.toFixed(1) });
+        if (state.wallRunEvents.length > 64) state.wallRunEvents.shift();
+      }
+    }
+    // UpdateWallRunLean (GGGoat.uc lines 1700-1720): pawnForward / pawnLeft dot
+    // Normal2D(Floor=wall normal); Aim = (wallLeftDot, -wallForwardDot), with
+    // Aim.Y clamped >= 0 when !mCanWallWalk.
+    if (g.wallRun) {
+      const fx = Math.sin(g.yaw), fz = Math.cos(g.yaw);
+      const lx = fz, lz = -fx;
+      const wallForwardDot = fx * g.wrNx + fz * g.wrNz;
+      const wallLeftDot = lx * g.wrNx + lz * g.wrNz;
+      g.wrAimX = wallLeftDot;
+      g.wrAimY = Math.max(0, -wallForwardDot);
+      g.wrLean = Math.max(-1, Math.min(1, wallLeftDot));
+      const absH = state.supportTop + g.y;
+      const touching = !!(state.wallContact && (state.wallContact.nx * g.wrNx + state.wallContact.nz * g.wrNz) > 0.5);
+      if (touching) g.wrLostTime = 0; else g.wrLostTime = (g.wrLostTime || 0) + dt;
+      const inputAway = mag > 0 ? (dx * g.wrNx + dz * g.wrNz) > 0.65 : false;
+      let exitReason = null;
+      if (g.wrTime > WALLRUN.maxTime) exitReason = 'timeout';
+      else if (g.wrLostTime > 0.22) exitReason = 'left-wall';
+      else if (absH > g.wallTop - 35) exitReason = 'top';
+      else if (inputAway) exitReason = 'away';
+      if (exitReason) {
+        g.wallRun = false;
+        g.wrTime = 0;
+        state.wallRunEvents.push({ t: +performance.now().toFixed(1), type: 'exit', reason: exitReason, x: +g.x.toFixed(1), y: +g.y.toFixed(1), z: +g.z.toFixed(1), vy: +g.vy.toFixed(1) });
+        if (state.wallRunEvents.length > 64) state.wallRunEvents.shift();
+        if (exitReason === 'top') g.vy = Math.max(g.vy, 120);
+      }
+    }
     // UE3 APawn::DoJump: JumpZ 650 from the ground on the press edge (held Space
     // does not auto-bunny-hop; a tap shorter than one frame is still queued).
     if (state.jumpQueued) {
@@ -2277,6 +2477,7 @@ function updateGame(dt) {
       if (g.grounded && g.y <= 0.01 && g.vy <= 0) {
         g.vy = JUMP_Z;
         g.grounded = false;
+        g.readyToWallRun = true;
         state.landRemain = 0;
         state.airStart = performance.now();
         state.jumpEvents.push({ t: +state.airStart.toFixed(1), x: +g.x.toFixed(1), z: +g.z.toFixed(1) });
@@ -2287,7 +2488,15 @@ function updateGame(dt) {
     // APawn::physFalling: realized gravity 2 * WorldGravityZ = 1500 u/s^2
     // (UE3 velocity refinement; native gravity capture), TerminalVelocity 4000;
     // landing clamps y=0 and triggers Land hold.
-    if (!g.grounded || g.y > 0 || g.vy !== 0) {
+    if (g.wallRun) {
+      // PHYS_WallRun: no falling gravity while climbing the wall face.
+      g.y += g.vy * dt;
+      if (g.y <= 0) {
+        g.y = 0; g.vy = 0; g.grounded = true; g.wallRun = false; g.wrTime = 0;
+        g.readyToWallRun = false; state.landRemain = LAND_HOLD; state.airStart = null;
+        state.wallRunEvents.push({ t: +performance.now().toFixed(1), type: 'exit', reason: 'ground', x: +g.x.toFixed(1), y: 0, z: +g.z.toFixed(1) });
+      }
+    } else if (!g.grounded || g.y > 0 || g.vy !== 0) {
       const vy0 = g.vy;
       if (!g.grounded) g.vy = Math.max(-TERMINAL_VELOCITY, vy0 - PAWN_GRAVITY_Z * dt);
       // Trapezoidal vertical step matches the continuous 650/-1500 ballistic arc
@@ -2339,6 +2548,7 @@ function updateGame(dt) {
         }
         if (!state.ragdoll || (state.ragdollCtl && !state.ragdollCtl.active)) {
           g.y = 0; g.vy = 0; g.grounded = true;
+          g.wallRun = false; g.wrTime = 0; g.readyToWallRun = false;
         }
       }
     }
@@ -2347,7 +2557,10 @@ function updateGame(dt) {
     const nowMs = performance.now();
     const hSpeed = Math.hypot(g.vx || 0, g.vz || 0);
     let clip;
-    if (!g.grounded || g.y > 0.001) {
+    if (g.wallRun) {
+      // Goat_AnimTree PHYS_WallRun -> AnimNodeAimOffset WallRunLeanNode -> Sprint.
+      clip = 'Sprint';
+    } else if (!g.grounded || g.y > 0.001) {
       // UDKAnimBlendByFall (Goat_AnimTree): rising -> Up/Jump; descending ->
       // Down/JumpIdle; descending with floor inside PreLandTime*1.5 look-ahead
       // -> PreLand. Positive vertical velocity re-enters Jump (pad bounce rule).
@@ -2362,7 +2575,7 @@ function updateGame(dt) {
       clip = hSpeed > 10 ? (hSpeed >= 554 ? 'Sprint' : 'Run') : 'Idle';
     }
     setGoatClip(g, clip, nowMs);
-    g.speed = moveSpeed > hSpeed ? moveSpeed : hSpeed;
+    g.speed = g.wallRun ? Math.max(WALLRUN.runSpeed, hSpeed) : (moveSpeed > hSpeed ? moveSpeed : hSpeed);
     if (hSpeed > 1) moving = true;
   } else {
     g.speed = moveSpeed;
@@ -2948,7 +3161,7 @@ const camTarget = [0, 0, 0];
 const camEye = [0, 0, 0];
 const UP = [0, 1, 0];
 let viewProj = null;
-const _proj = new Float32Array(16), _view = new Float32Array(16), _vp = new Float32Array(16);
+const _proj = new Float32Array(16), _view = new Float32Array(16), _vp = new Float32Array(16), _viewR = new Float32Array(16);
 const _gTrans = new Float32Array(16), _gRot = new Float32Array(16), _gScale = new Float32Array(16), _gModel = new Float32Array(16), _gOut = new Float32Array(16);
 const _gR2 = new Float32Array(16), _gR3 = new Float32Array(16);
 const GOAT_COLOR = [1.55, 1.5, 1.42];
@@ -2990,11 +3203,21 @@ function renderFrame(dt) {
     }
   }
 
-  const proj = mat4Perspective(state.vfov, w / h, 4, 260000, _proj);
-  state.lastCamera = { eye: [camEye[0], camEye[1], camEye[2]], target: [camTarget[0], camTarget[1], camTarget[2]] };
+  // Adaptive near plane: as close as allowed when zoomed in, up to 40 units at
+  // normal boom distance. Depth precision scales with near; near=40 increases
+  // z-buffer separation ~10x vs near=4 at the 8k-10k shelf/pot distances where
+  // overlapping surfaces fought on distant camera moves.
+  const camDistNow = Math.hypot(camTarget[0] - camEye[0], camTarget[1] - camEye[1], camTarget[2] - camEye[2]);
+  const nearPlane = Math.max(4, Math.min(40, camDistNow * 0.09));
+  const proj = mat4Perspective(state.vfov, w / h, nearPlane, 260000, _proj);
+  state.lastCamera = { eye: [camEye[0], camEye[1], camEye[2]], target: [camTarget[0], camTarget[1], camTarget[2]], near: nearPlane, far: 260000 };
   const camUp = (state.viewOverride && state.viewOverride.up) || UP;
   const view = mat4LookAt(camEye, camTarget, camUp, _view);
-  viewProj = mat4Multiply(proj, view, _vp);
+  // Rotation-only view: all vertex shaders subtract uCamPos in camera-relative
+  // space so world-coordinate magnitude (~100k-460k) never enters depth clip math.
+  for (let i = 0; i < 16; i++) _viewR[i] = view[i];
+  _viewR[12] = 0; _viewR[13] = 0; _viewR[14] = 0;
+  viewProj = mat4Multiply(proj, _viewR, _vp);
 
   // Authentic Launchpad world: house/room, floor, speakers, props, base, BSP
   gl.useProgram(basicProg);
@@ -3104,6 +3327,7 @@ function renderFrame(dt) {
     dancer.update(performance.now() / 1000);
     gl.useProgram(dancerProg);
     gl.uniformMatrix4fv(U.dancer.vp, false, viewProj);
+    gl.uniform3fv(U.dancer.camPos, camEye);
     gl.uniformMatrix4fv(U.dancer.model, false, dancer.model);
     gl.uniformMatrix4fv(U.dancer.bones, false, dancer.skinned);
     gl.uniform3fv(U.dancer.light, lightDir);
@@ -3119,9 +3343,10 @@ function renderFrame(dt) {
     for (let ci = 0; ci < 8; ci++) {
       const bx = ci & 1 ? bb[3] : bb[0], by = ci & 2 ? bb[4] : bb[1], bz = ci & 4 ? bb[5] : bb[2];
       transformPoint(dancer.model, bx, by, bz, pw);
-      const cx = viewProj[0]*pw[0] + viewProj[4]*pw[1] + viewProj[8]*pw[2] + viewProj[12];
-      const cy = viewProj[1]*pw[0] + viewProj[5]*pw[1] + viewProj[9]*pw[2] + viewProj[13];
-      const cw = viewProj[3]*pw[0] + viewProj[7]*pw[1] + viewProj[11]*pw[2] + viewProj[15];
+      const rx = pw[0] - camEye[0], ry = pw[1] - camEye[1], rz = pw[2] - camEye[2];
+      const cx = viewProj[0]*rx + viewProj[4]*ry + viewProj[8]*rz + viewProj[12];
+      const cy = viewProj[1]*rx + viewProj[5]*ry + viewProj[9]*rz + viewProj[13];
+      const cw = viewProj[3]*rx + viewProj[7]*ry + viewProj[11]*rz + viewProj[15];
       if (cw <= 0.001) continue;
       const sx = (cx / cw * 0.5 + 0.5) * w;
       const sy = (1 - (cy / cw * 0.5 + 0.5)) * h;
@@ -3145,6 +3370,13 @@ function renderFrame(dt) {
       mat4Multiply(_gRot, _gR2, _gModel);
       mat4RotateX(g.pitch || 0, _gR3);
       mat4Multiply(_gModel, _gR3, _gRot);
+    } else if (g.wallRun) {
+      // AnimNodeAimOffset WallRunLeanNode approximation: roll with Aim.X
+      // (wallLeftDot) and pitch forward with Aim.Y (clamped >= 0).
+      mat4RotateZ((g.wrLean || 0) * 0.6, _gR2);
+      mat4Multiply(_gRot, _gR2, _gModel);
+      mat4RotateX(-(g.wrAimY || 0) * 0.35, _gR3);
+      mat4Multiply(_gModel, _gR3, _gRot);
     }
     mat4Scale(1.05, 1.05, 1.05, _gScale);
     mat4Multiply(_gRot, _gScale, _gModel);
@@ -3160,6 +3392,7 @@ function renderFrame(dt) {
       if (state.ragdollCtl && state.ragdollCtl.active) applyRagdollPose();
       gl.useProgram(goatProg);
       gl.uniformMatrix4fv(U.goat.vp, false, viewProj);
+      gl.uniform3fv(U.goat.camPos, camEye);
       gl.uniformMatrix4fv(U.goat.model, false, _gOut);
       gl.uniformMatrix4fv(U.goat.bones, false, goatRig.skinned);
       gl.uniform3fv(U.goat.color, GOAT_COLOR);
@@ -3186,6 +3419,7 @@ function renderFrame(dt) {
   // 64 authentic pad keycaps, instanced (base + lit overlays) using authentic pad base/text textures
   gl.useProgram(padProg);
   gl.uniformMatrix4fv(U.pad.vp, false, viewProj);
+  gl.uniform3fv(U.pad.camPos, camEye);
   gl.uniform1f(U.pad.pulse, state.beatPulse);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, textures.pad_base);
   gl.uniform1i(U.pad.base, 0);
@@ -3217,14 +3451,16 @@ function animate(now) {
 }
 
 async function init() {
-  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData] = await Promise.all([
+  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta] = await Promise.all([
     fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
     fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
     fetch('assets/goat_rig.json').then(r => { if (!r.ok) throw new Error('goat_rig.json ' + r.status); return r.json(); }),
     fetch('assets/collision.bin').then(r => { if (!r.ok) throw new Error('collision.bin ' + r.status); return r.arrayBuffer(); }),
     fetch('assets/goat_ragdoll.json').then(r => { if (!r.ok) throw new Error('goat_ragdoll.json ' + r.status); return r.json(); }),
     fetch('assets/authentic_props.json').then(r => { if (!r.ok) throw new Error('authentic_props.json ' + r.status); return r.json(); }),
+    fetch('assets/audio_meta.json').then(r => { if (!r.ok) throw new Error('audio_meta.json ' + r.status); return r.json(); }),
   ]);
+  state.audio.meta = audioMeta;
   scene = parseScene(ab);
   state.collision = parseCollision(colAb);
   // Load every material texture referenced by the authentic world in parallel,
@@ -3369,6 +3605,8 @@ async function init() {
     canvas: { width: canvas.width, height: canvas.height, clientWidth: canvas.clientWidth, clientHeight: canvas.clientHeight },
     eye: state.lastCamera ? state.lastCamera.eye : null,
     target: state.lastCamera ? state.lastCamera.target : null,
+    near: state.lastCamera ? state.lastCamera.near : null,
+    far: state.lastCamera ? state.lastCamera.far : null,
     clip: state.lastCameraClip ? { ...state.lastCameraClip, effectiveDist: state.lastCameraClip.dist } : null,
     eyeDist: state.lastCamera ? Math.hypot(
       state.lastCamera.eye[0] - state.lastCamera.target[0],
@@ -3382,11 +3620,21 @@ async function init() {
   });
   window.__cameraClipProbe = (x, y, z, r = 4) => cameraSphereBlocked(x, y, z, r);
   window.__goatEllipsoidNorm = (x, y, z) => goatEllipsoidNorm(x, y, z, state.goat, state.groundY + state.goat.y);
+  window.__depthInfo = (z) => {
+    const near = state.lastCamera && state.lastCamera.near ? state.lastCamera.near : 4;
+    const far = state.lastCamera && state.lastCamera.far ? state.lastCamera.far : 260000;
+    const bits = 24;
+    const dz = (far - near) * z * z / (far * near * ((1 << bits) - 1));
+    const dzNear4 = (far - 4) * z * z / (far * 4 * ((1 << bits) - 1));
+    return { near, far, bits, z, cameraRelative: true, dz, dzNear4, improvement: dzNear4 / dz };
+  };
   window.__projectPoint = (x, y, z) => {
     if (!viewProj) return null;
-    const cx = viewProj[0]*x + viewProj[4]*y + viewProj[8]*z + viewProj[12];
-    const cy = viewProj[1]*x + viewProj[5]*y + viewProj[9]*z + viewProj[13];
-    const cw = viewProj[3]*x + viewProj[7]*y + viewProj[11]*z + viewProj[15];
+    const e = state.lastCamera ? state.lastCamera.eye : [0, 0, 0];
+    const rx = x - e[0], ry = y - e[1], rz = z - e[2];
+    const cx = viewProj[0]*rx + viewProj[4]*ry + viewProj[8]*rz + viewProj[12];
+    const cy = viewProj[1]*rx + viewProj[5]*ry + viewProj[9]*rz + viewProj[13];
+    const cw = viewProj[3]*rx + viewProj[7]*ry + viewProj[11]*rz + viewProj[15];
     if (cw <= 1e-6) return null;
     const nx = cx / cw, ny = cy / cw;
     const rect = canvas.getBoundingClientRect();
@@ -3402,6 +3650,8 @@ async function init() {
   window.__setView = setView;
   window.__collisionInfo = () => ({
     boxes: state.collision ? state.collision.nBoxes : 0,
+    hulls: state.collision ? state.collision.nHulls : 0,
+    hullTris: state.collision ? state.collision.nHullTris : 0,
     groundTris: state.collision ? state.collision.nTris : 0,
     wallTris: state.collision ? state.collision.nWallTris : 0,
     gridCells: state.collision && state.collision.grid ? state.collision.grid.cells.size : 0,
@@ -3414,6 +3664,7 @@ async function init() {
   window.__teleportGoat = (x, z, maxTop = 1e6) => {
     const g = state.goat;
     g.x = x; g.z = z; g.y = 0; g.vx = 0; g.vz = 0; g.vy = 0; g.grounded = false; g.clip = 'Idle'; g.speed = 0;
+    g.wallRun = false; g.wrTime = 0; g.readyToWallRun = true; state.wallRunCooldown = 0; state.wallContact = null;
     if (state.ragdollCtl) state.ragdollCtl.abort();
     state.ragdoll = false; state.ragdollAccum = 0;
     const sup = querySupport(x, z, maxTop);
@@ -3443,6 +3694,7 @@ async function init() {
     state.groundY = state.supportTop + state.groundSupportOff; state.goat.grounded = true; state.landRemain = 0; state.airStart = null; state.jumpQueued = false;
     if (state.ragdollCtl) state.ragdollCtl.abort();
     state.ragdoll = false; state.ragdollStart = null; state.ragdollAccum = 0;
+    state.goat.wallRun = false; state.goat.wrTime = 0; state.goat.readyToWallRun = true; state.wallRunCooldown = 0; state.wallContact = null;
     state.goat.roll = 0; state.goat.pitch = 0; state.goat.spinX = 0; state.goat.spinZ = 0;
     state.triedPerfectLanding = false; state.triedJumpTime = -100;
     state.lastLanding = null;
@@ -3509,6 +3761,22 @@ async function init() {
       opaqueReflectionDraws: refl.length,
     };
   };
+  window.__wallRunInfo = () => ({
+    active: !!state.goat.wallRun, ready: !!state.goat.readyToWallRun,
+    time: +(state.goat.wrTime || 0).toFixed(4),
+    normal: [state.goat.wrNx || 0, state.goat.wrNz || 0].map(v => +v.toFixed(4)),
+    wallTop: +(state.goat.wallTop || 0).toFixed(1),
+    aim: [+(state.goat.wrAimX || 0).toFixed(4), +(state.goat.wrAimY || 0).toFixed(4)],
+    lean: +(state.goat.wrLean || 0).toFixed(4),
+    clip: state.goat.clip, speed: +state.goat.speed.toFixed(1),
+    x: +state.goat.x.toFixed(2), y: +state.goat.y.toFixed(2), z: +state.goat.z.toFixed(2),
+    vy: +state.goat.vy.toFixed(2), vx: +state.goat.vx.toFixed(2), vz: +state.goat.vz.toFixed(2),
+    grounded: !!state.goat.grounded,
+    contact: state.wallContact ? { nx: +state.wallContact.nx.toFixed(3), nz: +state.wallContact.nz.toFixed(3), ny: +state.wallContact.ny.toFixed(3), top: +state.wallContact.top.toFixed(1), kind: state.wallContact.kind } : null,
+    events: state.wallRunEvents.slice(-16),
+    jumps: state.wallRunJumps,
+    constants: { ...WALLRUN },
+  });
   window.__parityInfo = () => ({
     padCount: padList.length,
     uniquePadTextures: state.padTexturesUnique || 0,
