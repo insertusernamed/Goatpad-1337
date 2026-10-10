@@ -124,6 +124,8 @@ layout(location=4) in vec3 aLmS0;
 layout(location=5) in vec3 aLmS1;
 layout(location=6) in vec4 aTan;
 layout(location=7) in vec4 aCell;
+layout(location=8) in vec2 aShadowUv;
+layout(location=9) in vec4 aShadowCell;
 uniform mat4 uVP;
 uniform mat4 uModel;
 uniform vec3 uCamPos;
@@ -136,6 +138,8 @@ out vec3 vLmS1;
 out vec3 vTangent;
 out vec3 vBitangent;
 out vec4 vCell;
+out vec2 vShadowUv;
+out vec4 vShadowCell;
 void main() {
   vec4 wp = uModel * vec4(aPos, 1.0);
   vWorldPos = wp.xyz;
@@ -147,6 +151,8 @@ void main() {
   vLmS0 = aLmS0;
   vLmS1 = aLmS1;
   vCell = aCell;
+  vShadowUv = aShadowUv;
+  vShadowCell = aShadowCell;
   vec3 wN = normalize(vNorm);
   vec3 wT = mat3(uModel) * aTan.xyz;
   wT = dot(wT, wT) > 1e-8 ? normalize(wT) : vec3(0.0);
@@ -171,10 +177,15 @@ in vec3 vLmS1;
 in vec3 vTangent;
 in vec3 vBitangent;
 in vec4 vCell;
+in vec2 vShadowUv;
+in vec4 vShadowCell;
 uniform vec3 uColor;
 uniform sampler2D uTex;
 uniform sampler2D uLmAvg;
 uniform sampler2D uLmDir;
+uniform sampler2D uLmShadow;
+uniform float uHasShadow;
+uniform vec2 uShadowTexel;
 uniform float uUseTex;
 uniform float uShade;
 uniform float uAlphaTest;
@@ -185,9 +196,58 @@ uniform vec2 uLmTexel;
 uniform vec3 uLightDir;
 uniform vec3 uCamPos;
 uniform float uOpacity;
+uniform vec3 uCamFwd;
+uniform vec3 uFogScale;
+uniform vec3 uFogExt;
+uniform vec3 uFogStart;
+uniform vec3 uFogMinH;
+uniform vec3 uFogMaxH;
+uniform vec3 uFogCol0;
+uniform vec3 uFogCol1;
+uniform vec3 uFogCol2;
+uniform float uFogCount;
+uniform float uCamY;
+vec3 applyHeightFog(vec3 src, vec3 worldVec, float viewZ) {
+  vec3 accum = vec3(0.0);
+  float trans = 1.0;
+  for (int i = 0; i < 3; i++) {
+    if (float(i) >= uFogCount) break;
+    float sc = i == 0 ? uFogScale.x : (i == 1 ? uFogScale.y : uFogScale.z);
+    float ex = i == 0 ? uFogExt.x : (i == 1 ? uFogExt.y : uFogExt.z);
+    float st = i == 0 ? uFogStart.x : (i == 1 ? uFogStart.y : uFogStart.z);
+    float mn = i == 0 ? uFogMinH.x : (i == 1 ? uFogMinH.y : uFogMinH.z);
+    float mx = i == 0 ? uFogMaxH.x : (i == 1 ? uFogMaxH.y : uFogMaxH.z);
+    vec3 fc = i == 0 ? uFogCol0 : (i == 1 ? uFogCol1 : uFogCol2);
+    float rayY = abs(worldVec.y) <= 0.001 ? 0.001 : worldVec.y;
+    float minPct = (mn - uCamY) / rayY;
+    float maxPct = (mx - uCamY) / rayY;
+    float slab = abs(clamp(maxPct, 0.0, 1.0) - clamp(minPct, 0.0, 1.0));
+    float layerDist = max(0.0, viewZ - st) * slab;
+    float scat = layerDist < ex ? exp2(sc * layerDist) : 0.0;
+    trans *= scat;
+    accum *= scat;
+    accum += (scat - 1.0) * fc;
+  }
+  return accum + src * trans;
+}
+
 uniform sampler2D uReflTex;
 uniform float uReflMode;
 uniform vec3 uReflScale;
+uniform vec3 uEmissive;
+uniform float uAuthSun;
+uniform float uVlm;
+uniform vec3 uSunRadiance;
+uniform vec3 uEnvDir;
+uniform vec3 uEnvRadiance;
+uniform vec3 uEnvUpper;
+uniform vec3 uEnvLower;
+uniform sampler2D uNormalTex;
+uniform sampler2D uDetailTex;
+uniform float uUseNormal;
+uniform float uUseDetail;
+uniform vec2 uNormalScale;
+uniform vec2 uDetailScale;
 out vec4 outColor;
 vec3 sampleGlassRefl(vec3 R) {
   vec3 a = abs(R);
@@ -217,6 +277,17 @@ void main() {
     albedo = pow(max(t, vec3(0.0)), vec3(2.2)) * uColor;
   }
   vec3 N = normalize(vNorm);
+  if (uUseNormal > 0.5 && dot(vTangent, vTangent) > 0.5) {
+    vec3 nm = texture(uNormalTex, vUv * uNormalScale).xyz * 2.0 - 1.0;
+    // UDK/UE3 tangent-space normal maps use D3D (green-down) convention.
+    nm.y = -nm.y;
+    vec3 Nt = normalize(vTangent);
+    vec3 Bt = normalize(vBitangent);
+    N = normalize(Nt * nm.x + Bt * nm.y + N * nm.z);
+  }
+  if (uUseDetail > 0.5) {
+    albedo *= pow(max(texture(uDetailTex, vUv * uDetailScale).rgb, vec3(0.0)), vec3(2.2));
+  }
   vec3 L = normalize(uLightDir);
   float ndl = abs(dot(N, L));
   float shade = mix(1.0, 0.13 + 0.39 * ndl, uShade);
@@ -235,10 +306,55 @@ void main() {
   vec3 lmDir = texture(uLmDir, lmUv).rgb * vLmS1;
   // UE3 baked-light exposure calibrated to the authentic reference frame.
   vec3 lmIrr = lmAvg * dot(lmDir, vec3(1.0 / 3.0)) * 0.75;
-  vec3 lin = albedo * mix(vec3(shade), lmIrr, hasLm);
+  vec3 lin;
+  if (hasLm > 0.5) {
+    float sunMask = 1.0;
+    if (uVlm > 0.5) {
+      // Authentic UE3 FLightMap1D vertex lightmap (A coeff * dot(B, 1/3 transfer)).
+      vec3 vlmIrr = vLmS0 * dot(vLmS1, vec3(1.0 / 3.0));
+      lin = albedo * vlmIrr;
+      sunMask = vCell.x; // authored vertexShadowMap factor (1 when absent)
+    } else {
+      lin = albedo * lmIrr;
+      if (uHasShadow > 0.5) {
+        // Authentic UE3 ShadowMapTexture2D distance-field transition distance:
+        // shadowFactor = (transitionDistance - 0.5 + penumbra/2) / penumbra,
+        // mask = pow(clamp(shadowFactor,0,1), distanceFieldShadowExponent).
+        vec2 shMin = vShadowCell.xy + uShadowTexel * 0.5;
+        vec2 shMax = vShadowCell.zw - uShadowTexel * 0.5;
+        vec2 shUv = (shMax.x > shMin.x && shMax.y > shMin.y) ? clamp(vShadowUv, shMin, shMax) : vShadowUv;
+        float transD = texture(uLmShadow, shUv).r;
+        float penumbra = 0.06666667;
+        float sf = (transD + (-0.5 + penumbra * 0.5)) / penumbra;
+        sunMask = pow(clamp(sf, 0.0, 1.0), 2.0);
+      }
+    }
+    // Dominant directional sun (lighting.json): dynamic direct diffuse masked by
+    // the authored static shadow binding; uSunRadiance is zero when irrelevantLights
+    // carries the sun GUID.
+    vec3 sunL2 = normalize(uLightDir);
+    lin += albedo * uSunRadiance * max(dot(N, sunL2), 0.0) * sunMask;
+  } else if (uShade > 0.5 && uAuthSun > 0.5) {
+    // Authentic UE3 base pass for non-lightmapped actors: cooked per-actor
+    // dynamic light environment (light-environments.json) + dominant sun.
+    vec3 sunL = normalize(uLightDir);
+    float sunNdl = max(dot(N, sunL), 0.0);
+    float upW = clamp(0.5 + 0.5 * N.y, 0.0, 1.0);
+    float dnW = 1.0 - upW;
+    vec3 amb = uEnvUpper * (upW * upW) + uEnvLower * (dnW * dnW);
+    vec3 dir = vec3(0.0);
+    if (dot(uEnvRadiance, vec3(1.0)) > 0.0) {
+      dir = uEnvRadiance * max(dot(N, normalize(uEnvDir)), 0.0);
+    }
+    vec3 lit = uSunRadiance * sunNdl + dir + amb;
+    lin = albedo * lit;
+  } else {
+    lin = albedo * shade;
+  }
+  lin += uEmissive;
   // Authentic UE3 baked directional-lightmap specular (ue3LightmapSpecular):
   // tangent-space reflection dotted against the three lightmap basis directions.
-  if (uShade > 0.5 && hasLm > 0.5 && dot(uSpecColor, vec3(1.0)) > 0.0 && dot(vTangent, vTangent) > 0.5) {
+  if (uShade > 0.5 && hasLm > 0.5 && uVlm < 0.5 && dot(uSpecColor, vec3(1.0)) > 0.0 && dot(vTangent, vTangent) > 0.5) {
     vec3 Vv = normalize(uCamPos - vWorldPos);
     vec3 Tt = normalize(vTangent);
     vec3 Bt = normalize(vBitangent);
@@ -262,6 +378,15 @@ void main() {
     vec3 Rr = reflect(-Vr, normalize(vNorm));
     vec3 refl = pow(max(sampleGlassRefl(Rr), vec3(0.0)), vec3(2.2));
     lin += refl * uReflScale;
+  }
+  if (uFogCount > 0.5) {
+    vec3 wv = vWorldPos - uCamPos;
+    float viewZ = dot(wv, uCamFwd);
+    // Authored fog densities are 2e-6..5e-6 in the interior slabs; below
+    // 4000 units the optical depth is <0.005 (native interior delta ~5e-6 avg).
+    // Skipping the 3-layer loop for near interior surfaces avoids fill-rate cost
+    // on HD 530/400 while exterior/window rays still get full UE3 height fog.
+    if (viewZ > 4000.0) lin = applyHeightFog(lin, wv, viewZ);
   }
   outColor = vec4(pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2)), uOpacity);
 }`;
@@ -398,7 +523,166 @@ void main() {
   outColor = vec4(pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
 }`;
 
+
+// Authentic M_Procedural_Sky_Afternoon / SpaceBG_Mat sky-dome shader (raw
+// WebGL2 port of the cooked UE3 sky material graph + old renderer reference).
+const skyVS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec4 aTan;
+layout(location=3) in vec2 aUv0;
+layout(location=4) in vec2 aUv1;
+layout(location=5) in vec2 aUv2;
+uniform mat4 uVP;
+uniform mat4 uModel;
+uniform vec3 uCamPos;
+out vec3 vSkyDir;
+out vec3 vWorldPos;
+out vec3 vNormalWorld;
+out vec3 vTangentWorld;
+out vec3 vBitangentWorld;
+out vec2 vUv0;
+out vec2 vUv2;
+void main() {
+  vec4 wp = uModel * vec4(aPos, 1.0);
+  vec3 center = uModel[3].xyz;
+  vWorldPos = wp.xyz;
+  vSkyDir = normalize(wp.xyz - center);
+  vNormalWorld = normalize(mat3(uModel) * aNorm);
+  vTangentWorld = normalize(mat3(uModel) * aTan.xyz);
+  vBitangentWorld = normalize(mat3(uModel) * (cross(aNorm, aTan.xyz) * aTan.w));
+  vUv0 = aUv0;
+  vUv2 = aUv2;
+  vec4 clip = uVP * vec4(wp.xyz - uCamPos, 1.0);
+  // Sky pass runs after opaque world with depth test LEQUAL at far depth, so it
+  // shades only truly visible sky pixels (interior walls occlude it) and the
+  // enclosing 409600-unit dome is never far-plane clipped.
+  gl_Position = vec4(clip.xy, clip.w * 0.999999, clip.w);
+}`;
+const skyFS = `#version 300 es
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+in vec3 vSkyDir;
+in vec3 vWorldPos;
+in vec3 vNormalWorld;
+in vec3 vTangentWorld;
+in vec3 vBitangentWorld;
+in vec2 vUv0;
+in vec2 vUv2;
+uniform sampler2D uCloudMask;
+uniform sampler2D uCloudNormal;
+uniform sampler2D uStars;
+uniform vec3 uCamPos;
+uniform float uTime;
+uniform float uSpeed;
+uniform vec3 uHorizon;
+uniform vec3 uZenith;
+uniform float uCloudBrightness;
+uniform float uCloudDarkness;
+uniform float uCloudOpacity;
+uniform float uRimBrightness;
+uniform float uSkyBrightness;
+uniform float uStarTiling;
+uniform vec3 uRimColor;
+uniform float uRimColorAlpha;
+uniform vec3 uStarColor;
+uniform float uStarColorAlpha;
+uniform vec3 uSunColor;
+uniform float uSunColorAlpha;
+uniform vec3 uSunDir;
+uniform vec3 uSunRadiance;
+uniform float uStarsEnabled;
+uniform float uLargeSun;
+uniform float uOutputGamma;
+uniform vec3 uCamFwd;
+uniform vec3 uFogScale;
+uniform vec3 uFogExt;
+uniform vec3 uFogStart;
+uniform vec3 uFogMinH;
+uniform vec3 uFogMaxH;
+uniform vec3 uFogCol0;
+uniform vec3 uFogCol1;
+uniform vec3 uFogCol2;
+uniform float uFogCount;
+uniform float uCamY;
+vec3 applyHeightFog(vec3 src, vec3 worldVec, float viewZ) {
+  vec3 accum = vec3(0.0);
+  float trans = 1.0;
+  for (int i = 0; i < 3; i++) {
+    if (float(i) >= uFogCount) break;
+    float sc = i == 0 ? uFogScale.x : (i == 1 ? uFogScale.y : uFogScale.z);
+    float ex = i == 0 ? uFogExt.x : (i == 1 ? uFogExt.y : uFogExt.z);
+    float st = i == 0 ? uFogStart.x : (i == 1 ? uFogStart.y : uFogStart.z);
+    float mn = i == 0 ? uFogMinH.x : (i == 1 ? uFogMinH.y : uFogMinH.z);
+    float mx = i == 0 ? uFogMaxH.x : (i == 1 ? uFogMaxH.y : uFogMaxH.z);
+    vec3 fc = i == 0 ? uFogCol0 : (i == 1 ? uFogCol1 : uFogCol2);
+    float rayY = abs(worldVec.y) <= 0.001 ? 0.001 : worldVec.y;
+    float minPct = (mn - uCamY) / rayY;
+    float maxPct = (mx - uCamY) / rayY;
+    float slab = abs(clamp(maxPct, 0.0, 1.0) - clamp(minPct, 0.0, 1.0));
+    float layerDist = max(0.0, viewZ - st) * slab;
+    float scat = layerDist < ex ? exp2(sc * layerDist) : 0.0;
+    trans *= scat;
+    accum *= scat;
+    accum += (scat - 1.0) * fc;
+  }
+  return accum + src * trans;
+}
+
+out vec4 outColor;
+vec3 srgbDecode(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
+void main() {
+  float slowTime = uTime * uSpeed * 4.0;
+  vec2 cloudUv0 = vUv0 + vec2(0.001 * slowTime, 0.0);
+  vec2 cloudUv1 = vec2(-vUv0.x, vUv0.y) + vec2(-0.002 * slowTime, 0.0);
+  vec2 cloudUv2 = vec2(-vUv0.x, vUv0.y) + vec2(-0.020 * uTime * uSpeed, 0.0);
+  float mask0 = srgbDecode(texture(uCloudMask, cloudUv0).rgb).r;
+  float mask1 = srgbDecode(texture(uCloudMask, cloudUv1).rgb).r;
+  float mask2 = srgbDecode(texture(uCloudMask, cloudUv2).rgb).r;
+  float maskSum = mask0 + 0.5 * mask1;
+  float cloud = clamp(mix(maskSum * 0.5, maskSum, mask2), 0.0, 1.0) * uCloudOpacity;
+  vec3 normal0 = texture(uCloudNormal, cloudUv0).rgb * 2.0 - 1.0;
+  vec3 normal1 = texture(uCloudNormal, cloudUv1).rgb * 2.0 - 1.0;
+  vec3 blendedNormal = mix(normal1, normal0, mask0);
+  mat3 tangentToWorld = mat3(normalize(vTangentWorld), normalize(vBitangentWorld), normalize(vNormalWorld));
+  vec3 cloudN = tangentToWorld * blendedNormal;
+  vec3 rimN = normalize(tangentToWorld * normalize(normal0 + normal1));
+  float biasedLight = dot(cloudN, uSunDir) * 0.5 + 0.5;
+  float cloudShade = mix(uCloudDarkness, uCloudBrightness, biasedLight * biasedLight);
+  float cylG = clamp(1.0 - vUv0.y, 0.0, 1.0);
+  float horizonAlpha = 1.0 - pow(1.0 - cylG * cylG, 2.0);
+  vec3 baseSky = mix(uZenith, uHorizon, horizonAlpha);
+  if (uStarsEnabled > 0.5) {
+    vec2 starUv = vUv2 * uStarTiling;
+    vec3 starBase = srgbDecode(texture(uStars, starUv).rgb);
+    vec3 starPan = srgbDecode(texture(uStars, starUv + vec2(0.02, -0.02) * uTime).rgb);
+    baseSky += starBase * (vec3(1.0) + 5.0 * starPan) * uStarColor * uStarColorAlpha;
+  }
+  vec3 cameraVector = normalize(uCamPos - vWorldPos);
+  float cameraFresnel = clamp(1.0 - dot(rimN, cameraVector), 0.0, 1.0);
+  float sunFacing = clamp(dot(-cameraVector, uSunDir), 0.0, 1.0);
+  float rim = cameraFresnel * uRimBrightness * pow(sunFacing, 10.0) * cloud;
+  float sunRadius = uLargeSun > 0.5 ? 0.002 : 0.001;
+  float sunDisc = clamp(1.0 - abs(sunFacing - 1.0) / sunRadius, 0.0, 1.0);
+  vec3 customLighting = vec3(cloudShade) * cloud;
+  customLighting += rim * uRimColor * uRimColorAlpha;
+  customLighting += sunDisc * uSunColor * uSunColorAlpha * (1.0 - cloud);
+  vec3 color = baseSky * (1.0 - cloud) + customLighting * uSunRadiance;
+  color *= uSkyBrightness;
+  if (uFogCount > 0.5) {
+    vec3 wv = vWorldPos - uCamPos;
+    color = applyHeightFog(color, wv, dot(wv, uCamFwd));
+  }
+  color = pow(clamp(color, 0.0, 1.0), vec3(uOutputGamma));
+  outColor = vec4(color, 1.0);
+}`;
+
 const basicProg = makeProgram(basicVS, basicFS, 'basic');
+const skyProg = makeProgram(skyVS, skyFS, 'sky');
 const padProg = makeProgram(padVS, padFS, 'pad');
 const _dqp = new URLSearchParams(location.search).get('dq') || '';
 const dancerProg = makeProgram(_dqp.includes('noskin') ? dancerVS.replace('vec4 lp = S * vec4(aPos, 1.0);', 'vec4 lp = vec4(aPos, 1.0);') : dancerVS, dancerFS, 'dancer');
@@ -416,6 +700,32 @@ const U = {
     reflTex: gl.getUniformLocation(basicProg, 'uReflTex'),
     reflMode: gl.getUniformLocation(basicProg, 'uReflMode'),
     reflScale: gl.getUniformLocation(basicProg, 'uReflScale'),
+    camFwd: gl.getUniformLocation(basicProg, 'uCamFwd'),
+    fogScale: gl.getUniformLocation(basicProg, 'uFogScale'),
+    fogExt: gl.getUniformLocation(basicProg, 'uFogExt'),
+    fogStart: gl.getUniformLocation(basicProg, 'uFogStart'),
+    fogMinH: gl.getUniformLocation(basicProg, 'uFogMinH'),
+    fogMaxH: gl.getUniformLocation(basicProg, 'uFogMaxH'),
+    fogCol0: gl.getUniformLocation(basicProg, 'uFogCol0'),
+    fogCol1: gl.getUniformLocation(basicProg, 'uFogCol1'),
+    fogCol2: gl.getUniformLocation(basicProg, 'uFogCol2'),
+    fogCount: gl.getUniformLocation(basicProg, 'uFogCount'),
+    camY: gl.getUniformLocation(basicProg, 'uCamY'),
+    emissive: gl.getUniformLocation(basicProg, 'uEmissive'),
+    authSun: gl.getUniformLocation(basicProg, 'uAuthSun'),
+    sunRadiance: gl.getUniformLocation(basicProg, 'uSunRadiance'), vlm: gl.getUniformLocation(basicProg, 'uVlm'),
+    lmShadow: gl.getUniformLocation(basicProg, 'uLmShadow'), hasShadow: gl.getUniformLocation(basicProg, 'uHasShadow'),
+    shadowTexel: gl.getUniformLocation(basicProg, 'uShadowTexel'),
+    envDir: gl.getUniformLocation(basicProg, 'uEnvDir'),
+    envRadiance: gl.getUniformLocation(basicProg, 'uEnvRadiance'),
+    envUpper: gl.getUniformLocation(basicProg, 'uEnvUpper'),
+    envLower: gl.getUniformLocation(basicProg, 'uEnvLower'),
+    normalTex: gl.getUniformLocation(basicProg, 'uNormalTex'),
+    detailTex: gl.getUniformLocation(basicProg, 'uDetailTex'),
+    useNormal: gl.getUniformLocation(basicProg, 'uUseNormal'),
+    useDetail: gl.getUniformLocation(basicProg, 'uUseDetail'),
+    normalScale: gl.getUniformLocation(basicProg, 'uNormalScale'),
+    detailScale: gl.getUniformLocation(basicProg, 'uDetailScale'),
   },
   pad: {
     vp: gl.getUniformLocation(padProg, 'uVP'), base: gl.getUniformLocation(padProg, 'uBase'),
@@ -428,6 +738,34 @@ const U = {
     bones: gl.getUniformLocation(dancerProg, 'uBones[0]'), tex: gl.getUniformLocation(dancerProg, 'uTex'),
     light: gl.getUniformLocation(dancerProg, 'uLightDir'),
     camPos: gl.getUniformLocation(dancerProg, 'uCamPos'),
+  },
+  sky: {
+    vp: gl.getUniformLocation(skyProg, 'uVP'), model: gl.getUniformLocation(skyProg, 'uModel'),
+    camPos: gl.getUniformLocation(skyProg, 'uCamPos'), time: gl.getUniformLocation(skyProg, 'uTime'),
+    cloudMask: gl.getUniformLocation(skyProg, 'uCloudMask'), cloudNormal: gl.getUniformLocation(skyProg, 'uCloudNormal'),
+    stars: gl.getUniformLocation(skyProg, 'uStars'),
+    speed: gl.getUniformLocation(skyProg, 'uSpeed'), horizon: gl.getUniformLocation(skyProg, 'uHorizon'),
+    zenith: gl.getUniformLocation(skyProg, 'uZenith'), cloudBrightness: gl.getUniformLocation(skyProg, 'uCloudBrightness'),
+    cloudDarkness: gl.getUniformLocation(skyProg, 'uCloudDarkness'), cloudOpacity: gl.getUniformLocation(skyProg, 'uCloudOpacity'),
+    rimBrightness: gl.getUniformLocation(skyProg, 'uRimBrightness'), skyBrightness: gl.getUniformLocation(skyProg, 'uSkyBrightness'),
+    starTiling: gl.getUniformLocation(skyProg, 'uStarTiling'), rimColor: gl.getUniformLocation(skyProg, 'uRimColor'),
+    rimColorAlpha: gl.getUniformLocation(skyProg, 'uRimColorAlpha'), starColor: gl.getUniformLocation(skyProg, 'uStarColor'),
+    starColorAlpha: gl.getUniformLocation(skyProg, 'uStarColorAlpha'), sunColor: gl.getUniformLocation(skyProg, 'uSunColor'),
+    sunColorAlpha: gl.getUniformLocation(skyProg, 'uSunColorAlpha'), sunDir: gl.getUniformLocation(skyProg, 'uSunDir'),
+    sunRadiance: gl.getUniformLocation(skyProg, 'uSunRadiance'), starsEnabled: gl.getUniformLocation(skyProg, 'uStarsEnabled'),
+    largeSun: gl.getUniformLocation(skyProg, 'uLargeSun'),
+    outputGamma: gl.getUniformLocation(skyProg, 'uOutputGamma'),
+    camFwd: gl.getUniformLocation(skyProg, 'uCamFwd'),
+    fogScale: gl.getUniformLocation(skyProg, 'uFogScale'),
+    fogExt: gl.getUniformLocation(skyProg, 'uFogExt'),
+    fogStart: gl.getUniformLocation(skyProg, 'uFogStart'),
+    fogMinH: gl.getUniformLocation(skyProg, 'uFogMinH'),
+    fogMaxH: gl.getUniformLocation(skyProg, 'uFogMaxH'),
+    fogCol0: gl.getUniformLocation(skyProg, 'uFogCol0'),
+    fogCol1: gl.getUniformLocation(skyProg, 'uFogCol1'),
+    fogCol2: gl.getUniformLocation(skyProg, 'uFogCol2'),
+    fogCount: gl.getUniformLocation(skyProg, 'uFogCount'),
+    camY: gl.getUniformLocation(skyProg, 'uCamY'),
   },
   goat: {
     vp: gl.getUniformLocation(goatProg, 'uVP'), model: gl.getUniformLocation(goatProg, 'uModel'),
@@ -515,6 +853,31 @@ function parseScene(arrayBuffer) {
   return { header, meshes };
 }
 
+function parseSky(arrayBuffer) {
+  const dv = new DataView(arrayBuffer);
+  const magic = String.fromCharCode(...new Uint8Array(arrayBuffer, 0, 4));
+  if (magic !== 'SKY1') throw new Error('bad sky magic');
+  const hlen = dv.getUint32(8, true);
+  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(arrayBuffer, 12, hlen)));
+  const base = (12 + hlen + 3) & ~3;
+  const L = header.layout;
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const bind = (loc, data, size) => {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+  };
+  const arr = (k) => new Float32Array(arrayBuffer, base + L[k].off, L[k].count);
+  bind(0, arr('pos'), 3); bind(1, arr('nrm'), 3); bind(2, arr('tan'), 4);
+  bind(3, arr('uv0'), 2); bind(4, arr('uv1'), 2); bind(5, arr('uv2'), 2);
+  const idx = new Uint16Array(arrayBuffer, base + L.idx.off, L.idx.count);
+  const ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  return { header, vao, count: idx.length };
+}
+
 // ---------- scene state ----------
 const state = {
   ready: false,
@@ -585,6 +948,7 @@ let litPadVAOs = null;
 let goatModel = null;
 let staticDraws = [];
 let staticTransDraws = [];
+let lodActors = [];
 let ledOverlayDraws = [];
 let audioFetcherStarted = false;
 let offlineDecodeCtx = null;
@@ -592,6 +956,8 @@ let dancer = null;
 let goatRig = null;
 let physicsProps = [];
 let padAtlasTex = null;
+let skyMesh = null;
+let skyTex = null;
 
 function padWorldLoc(loc) { return [-loc[0], loc[2], -loc[1]]; }
 function padWorldScl(scl) { return [scl[0], scl[2], scl[1]]; }
@@ -731,12 +1097,31 @@ function buildStaticDraws(scene) {
   const LED_Z = [19214.7, 18578.8, 17931.0, 17292.6, 16654.2, 16015.9, 15372.8, 14729.7];
   const texByName = textures.byName || {};
   const buckets = new Map();
+  const lodGroups = new Map();
+  // Work list: each actor plus, when authored, its cooked LOD1 variant draw.
+  // LOD selection follows UE3 CULL_DISTANCE_TO_BOUNDS (ue3-lod.js).
+  const work = [];
   for (let actorIdx = 0; actorIdx < scene.header.actors.length; actorIdx++) {
     const a = scene.header.actors[actorIdx];
     if (a.mesh === 'CasualMan_01_Skeletal') continue;
     if (state.authenticPropActorIdx && state.authenticPropActorIdx.has(actorIdx)) continue;
-    const mesh = scene.meshes[a.mesh];
+    if (!scene.meshes[a.mesh]) continue;
+    work.push({ a, actorIdx, owner: a.lod ? actorIdx : -1, level: 0 });
+    if (a.lod && scene.meshes[a.lod.mesh]) work.push({ a, actorIdx, owner: actorIdx, level: 1 });
+  }
+  const readVlm = (meta) => {
+    if (!meta || !meta.vlm || !scene.buf) return null;
+    const bytes = new Uint8Array(scene.buf, scene.base + meta.vlm.off, meta.vlm.count * 7);
+    return { A: bytes.subarray(0, meta.vlm.count * 3), B: bytes.subarray(meta.vlm.count * 3, meta.vlm.count * 6), S: bytes.subarray(meta.vlm.count * 6, meta.vlm.count * 7), count: meta.vlm.count };
+  };
+  for (const item of work) {
+    const a = item.a;
+    const actorIdx = item.actorIdx;
+    const level = item.level;
+    const meshName = level === 1 ? a.lod.mesh : a.mesh;
+    const mesh = scene.meshes[meshName];
     if (!mesh) continue;
+    const vlmData = readVlm(level === 1 ? (a.lod ? a.lod : null) : a);
     const M = a.model;
     const mDet = M[0]*(M[5]*M[10]-M[6]*M[9]) - M[4]*(M[1]*M[10]-M[2]*M[9]) + M[8]*(M[1]*M[6]-M[2]*M[5]);
     const mDetSign = mDet < 0 ? -1 : 1;
@@ -770,6 +1155,11 @@ function buildStaticDraws(scene) {
       const uvScale = m.uvs || [1, 1];
       const specColor = m.sc ? [m.sc[0], m.sc[1], m.sc[2]] : [0, 0, 0];
       const specPow = m.sp !== undefined ? m.sp : 15.0;
+      const emissive = m.em ? [m.em[0], m.em[1], m.em[2]] : [0, 0, 0];
+      const normalTex = m.ntex ? (texByName[m.ntex] || null) : null;
+      const detailTex = m.dtex ? (texByName[m.dtex] || null) : null;
+      const normalScale = m.nuv || [1, 1];
+      const detailScale = m.duv || [3, 3];
       const additive = m.blend === 'BLEND_Additive';
       const masked = m.blend === 'BLEND_Masked' && ['beech_03','beech_01_beech_a','Bush_01','Bush_02','Grass_02'].includes(a.mesh);
       // Authentic UE3 BLEND_Translucent (house window + Hotel_Glass_APEX panes):
@@ -779,13 +1169,21 @@ function buildStaticDraws(scene) {
       const reflName = translucent && m.refl ? m.refl : null;
       const reflScale = reflName ? (m.rs || [0.5, 0.5, 0.5]) : [0, 0, 0];
       const shade = translucent ? 0.0 : 1.0;
-      const subLm = a.subLm && a.subLm[si] ? a.subLm[si] : a.lm;
+      const env = (a.src !== undefined && scene.header.env) ? (scene.header.env[String(a.src)] || null) : null;
+      const authSun = (env && !additive && !translucent) ? 1.0 : 0.0;
+      const envKey = env ? (env.dom + '|' + env.up.join(',') + '|' + env.lo.join(',') + '|' + (env.dir ? env.dir.join(',') : '') + '|' + (env.rad ? env.rad.join(',') : '')) : '';
+      const subLm = level === 1 ? (a.lod.lm || null) : (a.subLm && a.subLm[si] ? a.subLm[si] : a.lm);
       const atlas = scene.header.lmAtlas;
       const cell = subLm && atlas ? atlas.cells[subLm.avg] : null;
       const useLm = !!(cell && shade > 0.5 && !additive);
-      const key = (translucent ? 'tr' + actorIdx + '|' : '') + (ledOverlayCol >= 0 ? 'ledov' + ledOverlayCol + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + opacity + '|' + (reflName || '') + '|' + specColor.join(',') + '|' + specPow;
+      const shName = subLm ? subLm.sh : null;
+      const shCell = shName && atlas ? atlas.cells[shName] : null;
+      const useSh = !!(shCell && shade > 0.5 && !additive && !vlmData);
+      const SW = (atlas && atlas.shadowW) || 1, SH = (atlas && atlas.shadowH) || 1;
+      const sunRel = vlmData ? (a.sunRel !== undefined ? a.sunRel : 1) : (subLm && subLm.sun !== undefined ? subLm.sun : (a.sunRel !== undefined ? a.sunRel : 1));
+      const key = (item.owner >= 0 ? 'lod' + item.owner + '_' + level + '|' : '') + (vlmData ? 'vlm|' : '') + (useSh ? 'sh|' : '') + 'sr' + sunRel + '|' + (translucent ? 'tr' + actorIdx + '|' : '') + (ledOverlayCol >= 0 ? 'ledov' + ledOverlayCol + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + opacity + '|' + (reflName || '') + '|' + specColor.join(',') + '|' + specPow + '|' + emissive.join(',') + '|' + (m.ntex || '') + '|' + (m.dtex || '') + '|' + normalScale.join(',') + '|' + detailScale.join(',') + '|' + authSun + '|' + envKey;
       let b = buckets.get(key);
-      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, translucent, opacity, reflTex: reflName && textures.cube ? (textures.cube[reflName] || null) : null, reflName, reflScale, shade, specColor, specPow, ledOverlayCol, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], cell: [], idx: [], vbase: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
+      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, translucent, opacity, reflTex: reflName && textures.cube ? (textures.cube[reflName] || null) : null, reflName, reflScale, shade, specColor, specPow, emissive, normalTex, detailTex, normalScale, detailScale, authSun, env, ledOverlayCol, lodOwner: item.owner, lodLevel: level, vlm: !!vlmData, hasShadow: useSh, sunRel, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], cell: [], shu: [], shcell: [], idx: [], vbase: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
       const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData, lmuv = mesh.lmUvData || uv, tans = mesh.tanData;
       const nScale = nrm instanceof Int8Array ? 1 / 127 : 1;
       const tScale = tans instanceof Int8Array ? 1 / 127 : 1;
@@ -811,7 +1209,12 @@ function buildStaticDraws(scene) {
         b.tan.push(M[0]*tx + M[4]*ty + M[8]*tz,
                    M[1]*tx + M[5]*ty + M[9]*tz,
                    M[2]*tx + M[6]*ty + M[10]*tz, tw);
-        if (useLm) {
+        if (vlmData) {
+          b.lmu.push(0, 0);
+          b.ls0.push(vlmData.A[i*3] / 255, vlmData.A[i*3+1] / 255, vlmData.A[i*3+2] / 255);
+          b.ls1.push(vlmData.B[i*3] / 255, vlmData.B[i*3+1] / 255, vlmData.B[i*3+2] / 255);
+          b.cell.push(vlmData.S[i] / 255, 0, 0, 0);
+        } else if (useLm) {
           const au = lmuv[i*2], av = lmuv[i*2+1];
           let lx = au * csx + cbx;
           let ly = csy * (1.0 - av) + cby;
@@ -824,6 +1227,20 @@ function buildStaticDraws(scene) {
         } else {
           b.lmu.push(0, 0); b.ls0.push(0, 0, 0); b.ls1.push(0, 0, 0);
           b.cell.push(0, 0, 0, 0);
+        }
+        if (useSh) {
+          const au = lmuv[i*2], av = lmuv[i*2+1];
+          const scsx = subLm.shcs ? subLm.shcs[0] : 1, scsy = subLm.shcs ? subLm.shcs[1] : 1;
+          const scbx = subLm.shcb ? subLm.shcb[0] : 0, scby = subLm.shcb ? subLm.shcb[1] : 0;
+          let sx = au * scsx + scbx;
+          let sy = scsy * (1.0 - av) + scby;
+          sx = sx < 0 ? 0 : (sx > 1 ? 1 : sx);
+          sy = sy < 0 ? 0 : (sy > 1 ? 1 : sy);
+          b.shu.push((shCell[0] + sx * shCell[2]) / SW, (shCell[1] + sy * shCell[3]) / SH);
+          b.shcell.push(shCell[0] / SW, shCell[1] / SH, (shCell[0] + shCell[2]) / SW, (shCell[1] + shCell[3]) / SH);
+        } else {
+          b.shu.push(0, 0);
+          b.shcell.push(0, 0, 0, 0);
         }
       }
       for (let k = 0; k < sm.count; k++) b.idx.push(sm.indices[k] + base);
@@ -840,6 +1257,7 @@ function buildStaticDraws(scene) {
     };
     bind(0, b.pos, 3); bind(1, b.nrm, 3); bind(2, b.uv, 2);
     bind(3, b.lmu, 2); bind(4, b.ls0, 3); bind(5, b.ls1, 3); bind(6, b.tan, 4); bind(7, b.cell, 4);
+    bind(8, b.shu, 2); bind(9, b.shcell, 4);
     const ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(b.idx), gl.STATIC_DRAW);
     gl.bindVertexArray(null);
@@ -849,13 +1267,25 @@ function buildStaticDraws(scene) {
       translucent: b.translucent, opacity: b.opacity, reflTex: b.reflTex, reflMode: b.reflTex ? 1.0 : 0.0,
       reflScale: b.reflScale, center: b.translucent ? [b.cx / Math.max(1, b.vbase), b.cy / Math.max(1, b.vbase), b.cz / Math.max(1, b.vbase)] : null,
       specColor: b.specColor, specPow: b.specPow,
+      emissive: b.emissive, normalTex: b.normalTex, detailTex: b.detailTex, normalScale: b.normalScale, detailScale: b.detailScale, authSun: b.authSun, env: b.env,
+      vlm: b.vlm ? 1 : 0, hasShadow: b.hasShadow, sunRel: b.sunRel, lodOwner: b.lodOwner, lodLevel: b.lodLevel,
     };
-    if (b.ledOverlayCol >= 0) ledOverlayDraws.push({ col: b.ledOverlayCol, draw });
+    if (b.lodOwner >= 0) {
+      let lg = lodGroups.get(b.lodOwner);
+      if (!lg) { lg = { lod0: [], lod1: [] }; lodGroups.set(b.lodOwner, lg); }
+      (b.lodLevel === 1 ? lg.lod1 : lg.lod0).push(draw);
+    } else if (b.ledOverlayCol >= 0) ledOverlayDraws.push({ col: b.ledOverlayCol, draw });
     else staticDraws.push(draw);
   }
   // opaque/masked first, translucent after, additive last
   staticDraws.sort((a, b) => ((a.translucent ? 1 : 0) + (a.additive ? 2 : 0)) - ((b.translucent ? 1 : 0) + (b.additive ? 2 : 0)));
   staticTransDraws = staticDraws.filter(d => d.translucent);
+  lodActors = [];
+  for (const [owner, lg] of lodGroups) {
+    const a = scene.header.actors[owner];
+    if (!a || !a.lod) continue;
+    lodActors.push({ mesh: a.mesh, src: a.src, min: a.lod.min, max: a.lod.max, maxRange: a.lod.maxRange, ratio: a.lod.ratio, count: a.lod.count, draw0: lg.lod0, draw1: lg.lod1, current: 0 });
+  }
   state.ledOverlayDraws = ledOverlayDraws;
   state.glassDrawCount = staticTransDraws.length;
 }
@@ -1093,7 +1523,22 @@ function activatePad(p, source) {
 function deactivatePad(p, source) {
   if (!p || !state.active.has(p.index)) return { active: false };
   state.active.delete(p.index);
-  stopColumnVoice(p.gv);
+  // Authentic Kismet deselect (cN -> 0): the poll gate `cN > 0` fails, so the
+  // column PlaySound_0 Stop node is NOT fired. The current C<N>Loop voice is
+  // left to play out on its own (non-looping cues finish their authored
+  // Duration; keys 15/25 SoundNodeLooping keep looping) until another pad in
+  // the same column is selected, which fires Stop -> Stopped -> Play.
+  const a = state.audio;
+  if (a) {
+    if (!a.selectionLog) a.selectionLog = [];
+    const tail = !!(a.colSource && a.colSource[p.gv]);
+    a.selectionLog.push({
+      t: a.ctx ? +a.ctx.currentTime.toFixed(3) : +(performance.now() / 1000).toFixed(3),
+      col: p.gv, key: p.audioKey, source: source || '',
+      action: tail ? 'deselect-keep-tail' : 'deselect-idle',
+    });
+    if (a.selectionLog.length > 128) a.selectionLog.shift();
+  }
   state.inputEvents.push({ type: 'pad-deactivate', gu: p.gu, gv: p.gv, key: p.audioKey, source, t: performance.now() });
   updateLitInstances();
   return { active: false, gu: p.gu, gv: p.gv, audioKey: p.audioKey };
@@ -1121,7 +1566,22 @@ function schedulerTick() {
   for (let col = 0; col < 8; col++) {
     let p = null;
     for (const idx of state.active) { const q = padList[idx]; if (q && q.gv === col) { p = q; break; } }
-    if (!p) continue;
+    if (!p) {
+      // cN = 0: Kismet no longer polls this column, so a non-looping cue
+      // finishes naturally (no restart loop); retire the finished voice so a
+      // later selection/state read is accurate. Looping tails stay active.
+      if (a.colSource[col] && a.colKey[col]) {
+        const key = a.colKey[col];
+        const buf = a.buffers.get(key);
+        const meta = buf ? audioMetaFor(key, buf) : null;
+        if (meta && !meta.loop && (a.colEnd[col] || 0) > 0 && now > a.colEnd[col] + 0.05) {
+          a.colSource[col] = null;
+          a.colKey[col] = null;
+          a.colEnd[col] = 0;
+        }
+      }
+      continue;
+    }
     const buf = a.buffers.get(p.audioKey);
     if (!buf) { startColumnCue(col, p, now + 0.005, 'play'); continue; }
     const meta = audioMetaFor(p.audioKey, buf);
@@ -3166,7 +3626,67 @@ const _gTrans = new Float32Array(16), _gRot = new Float32Array(16), _gScale = ne
 const _gR2 = new Float32Array(16), _gR3 = new Float32Array(16);
 const GOAT_COLOR = [1.55, 1.5, 1.42];
 const lightDir = [0.35, 0.8, 0.45];
+// Cooked lighting.json dominant sun (UE ray dir -> app world direction-to-light)
+// and skylight hemisphere ambient for UE3's non-lightmapped dynamic base pass.
+const SUN_DIR = [0.21352655, 0.68988765, -0.69170908];
+const SUN_RAD = [3.5, 2.6575484, 1.9617470];
+const SKY_AMB = [0.0850692, 0.0724861, 0.1315874];
 const IDENTITY4 = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+
+
+// Authentic UE3 LegacyHeightFog pass (3 authored HeightFog actors from
+// lighting.json / captured HeightFogCommon.usf). Layer order and color
+// normalization follow the captured Linux shader and old renderer port.
+const _fogState = {
+  scale: new Float32Array(3), ext: new Float32Array(3), start: new Float32Array(3),
+  minH: new Float32Array(3), maxH: new Float32Array(3), col: new Float32Array(9), count: 0,
+};
+const _camFwd = new Float32Array(3);
+function updateHeightFog(camEyeV, camTargetV) {
+  let f = _camFwd;
+  f[0] = camTargetV[0] - camEyeV[0]; f[1] = camTargetV[1] - camEyeV[1]; f[2] = camTargetV[2] - camEyeV[2];
+  const fl = Math.hypot(f[0], f[1], f[2]) || 1;
+  f[0] /= fl; f[1] /= fl; f[2] /= fl;
+  const raw = (skyMesh && skyMesh.header.heightFog) || [];
+  if (!raw.length) { _fogState.count = 0; return; }
+  const layers = raw.slice().sort((a, b) => b.height - a.height).slice(0, 3);
+  const n = layers.length;
+  const ordered = [];
+  const camY = camEyeV[1];
+  for (let asc = n - 1; asc >= 0; asc--) {
+    if (layers[asc].height > camY) {
+      for (let dsc = 0; dsc <= asc; dsc++) ordered.push(dsc);
+      break;
+    }
+    ordered.push(asc);
+  }
+  for (let slot = 0; slot < ordered.length; slot++) {
+    const si = ordered[slot], L = layers[si];
+    _fogState.scale[slot] = Math.log2(Math.max(1e-8, Math.fround(1 - L.density)));
+    _fogState.ext[slot] = L.extinctionDistance !== undefined ? L.extinctionDistance : 100000000;
+    _fogState.start[slot] = Math.max(0, L.startDist || 0);
+    _fogState.minH[slot] = si + 1 < n ? layers[si + 1].height : -262144;
+    _fogState.maxH[slot] = L.height;
+    const br = L.lightBrightness || 0;
+    for (let c = 0; c < 3; c++) {
+      _fogState.col[slot * 3 + c] = Math.pow(L.lightColor[c], 2.2) * br / Math.log(0.5);
+    }
+  }
+  _fogState.count = ordered.length;
+}
+function setFogUniforms(u, camEyeV) {
+  gl.uniform3fv(u.camFwd, _camFwd);
+  gl.uniform3fv(u.fogScale, _fogState.scale);
+  gl.uniform3fv(u.fogExt, _fogState.ext);
+  gl.uniform3fv(u.fogStart, _fogState.start);
+  gl.uniform3fv(u.fogMinH, _fogState.minH);
+  gl.uniform3fv(u.fogMaxH, _fogState.maxH);
+  gl.uniform3fv(u.fogCol0, _fogState.col.subarray(0, 3));
+  gl.uniform3fv(u.fogCol1, _fogState.col.subarray(3, 6));
+  gl.uniform3fv(u.fogCol2, _fogState.col.subarray(6, 9));
+  gl.uniform1f(u.fogCount, _fogState.count);
+  gl.uniform1f(u.camY, camEyeV[1]);
+}
 
 function renderFrame(dt) {
   const w = canvas.width, h = canvas.height;
@@ -3218,14 +3738,30 @@ function renderFrame(dt) {
   for (let i = 0; i < 16; i++) _viewR[i] = view[i];
   _viewR[12] = 0; _viewR[13] = 0; _viewR[14] = 0;
   viewProj = mat4Multiply(proj, _viewR, _vp);
+  updateHeightFog(camEye, camTarget);
 
   // Authentic Launchpad world: house/room, floor, speakers, props, base, BSP
   gl.useProgram(basicProg);
   gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
   gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
-  gl.uniform3fv(U.basic.light, lightDir);
+  gl.uniform3fv(U.basic.light, SUN_DIR);
   gl.uniform3fv(U.basic.camPos, camEye);
+  gl.uniform3fv(U.basic.sunRadiance, SUN_RAD);
+  gl.uniform3fv(U.basic.envDir, [0, 1, 0]);
+  gl.uniform3fv(U.basic.envRadiance, [0, 0, 0]);
+  gl.uniform3fv(U.basic.envUpper, [0, 0, 0]);
+  gl.uniform3fv(U.basic.envLower, [0, 0, 0]);
+  gl.uniform3fv(U.basic.emissive, [0, 0, 0]);
+  gl.uniform1f(U.basic.authSun, 0.0);
+  gl.uniform1f(U.basic.vlm, 0.0);
+  gl.uniform1f(U.basic.hasShadow, 0.0);
+  gl.uniform1f(U.basic.useNormal, 0.0);
+  gl.uniform1f(U.basic.useDetail, 0.0);
+  gl.uniform2f(U.basic.normalScale, 1, 1);
+  gl.uniform2f(U.basic.detailScale, 3, 3);
   gl.uniform1i(U.basic.tex, 0);
+  gl.uniform1i(U.basic.normalTex, 4);
+  gl.uniform1i(U.basic.detailTex, 5);
   gl.activeTexture(gl.TEXTURE0);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, textures.lm_avg);
   gl.uniform1i(U.basic.lmAvg, 1);
@@ -3233,8 +3769,12 @@ function renderFrame(dt) {
   gl.uniform1i(U.basic.lmDir, 2);
   const lmAtlasMeta = (state.sceneHeader && state.sceneHeader.lmAtlas) || null;
   gl.uniform2f(U.basic.lmTexel, lmAtlasMeta ? 1 / lmAtlasMeta.w : 1 / 2048, lmAtlasMeta ? 1 / lmAtlasMeta.h : 1 / 4096);
+  gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, textures.lm_shadow || null);
+  gl.uniform1i(U.basic.lmShadow, 6);
+  gl.uniform2f(U.basic.shadowTexel, lmAtlasMeta && lmAtlasMeta.shadowW ? 1 / lmAtlasMeta.shadowW : 1 / 2048, lmAtlasMeta && lmAtlasMeta.shadowH ? 1 / lmAtlasMeta.shadowH : 1 / 2048);
   gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, textures.cube ? textures.cube.Level_02 : null);
   gl.uniform1i(U.basic.reflTex, 3);
+  setFogUniforms(U.basic, camEye);
   gl.activeTexture(gl.TEXTURE0);
   // Sort translucent glass back-to-front for stable alpha compositing.
   if (staticTransDraws.length > 1) {
@@ -3255,6 +3795,34 @@ function renderFrame(dt) {
     gl.uniform3fv(U.basic.specColor, d.specColor || [0, 0, 0]);
     gl.uniform1f(U.basic.specPow, d.specPow || 15.0);
     gl.uniform2f(U.basic.uvScale, d.uvScale[0], d.uvScale[1]);
+    gl.uniform3fv(U.basic.emissive, d.emissive || [0, 0, 0]);
+    gl.uniform1f(U.basic.authSun, d.authSun || 0.0);
+    gl.uniform1f(U.basic.vlm, d.vlm ? 1.0 : 0.0);
+    gl.uniform1f(U.basic.hasShadow, d.hasShadow ? 1.0 : 0.0);
+    const de = d.env;
+    if (de) {
+      const dom = d.sunRel === 0 ? 0 : (de.dom !== undefined ? de.dom : 1);
+      gl.uniform3f(U.basic.sunRadiance, SUN_RAD[0] * dom, SUN_RAD[1] * dom, SUN_RAD[2] * dom);
+      gl.uniform3fv(U.basic.envDir, de.dir || [0, 1, 0]);
+      gl.uniform3fv(U.basic.envRadiance, de.rad || [0, 0, 0]);
+      gl.uniform3fv(U.basic.envUpper, de.up);
+      gl.uniform3fv(U.basic.envLower, de.lo);
+    } else {
+      const sr = d.sunRel === 0 ? 0 : 1;
+      gl.uniform3f(U.basic.sunRadiance, SUN_RAD[0] * sr, SUN_RAD[1] * sr, SUN_RAD[2] * sr);
+    }
+    gl.uniform1f(U.basic.useNormal, d.normalTex ? 1.0 : 0.0);
+    gl.uniform1f(U.basic.useDetail, d.detailTex ? 1.0 : 0.0);
+    const ns = d.normalScale || [1, 1], ds = d.detailScale || [3, 3];
+    gl.uniform2f(U.basic.normalScale, ns[0], ns[1]);
+    gl.uniform2f(U.basic.detailScale, ds[0], ds[1]);
+    if (d.normalTex) {
+      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, d.normalTex);
+    }
+    if (d.detailTex) {
+      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, d.detailTex);
+    }
+    if (d.normalTex || d.detailTex) gl.activeTexture(gl.TEXTURE0);
     if (d.reflTex) { gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, d.reflTex); gl.activeTexture(gl.TEXTURE0); }
     if (d.tex) {
       gl.bindTexture(gl.TEXTURE_2D, d.tex);
@@ -3269,6 +3837,75 @@ function renderFrame(dt) {
     if (d.translucent || d.additive) continue;
     applyBasic(d);
   }
+  // UE3 CULL_DISTANCE_TO_BOUNDS LOD selection (hFOV / DefaultFOV 70 scaling).
+  if (lodActors.length) {
+    const fovRatio = (state.hfov * 180 / Math.PI) / 70;
+    for (const la of lodActors) {
+      let dx = 0, dy = 0, dz = 0;
+      if (camEye[0] < la.min[0]) dx = la.min[0] - camEye[0]; else if (camEye[0] > la.max[0]) dx = camEye[0] - la.max[0];
+      if (camEye[1] < la.min[1]) dy = la.min[1] - camEye[1]; else if (camEye[1] > la.max[1]) dy = camEye[1] - la.max[1];
+      if (camEye[2] < la.min[2]) dz = la.min[2] - camEye[2]; else if (camEye[2] > la.max[2]) dz = camEye[2] - la.max[2];
+      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) * fovRatio;
+      const level = dist >= la.maxRange * la.ratio / la.count ? 1 : 0;
+      la.current = level;
+      for (const d of (level === 1 ? la.draw1 : la.draw0)) applyBasic(d);
+    }
+  }
+
+  // Authentic sky domes first as background (no depth); opaque world draws over them.
+  if (skyMesh && skyTex) {
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
+    // SM_SkySphere winding/normals face inward and the cooked sky materials are
+    // single-sided (twoSided=false). Back-face cull so the smaller SpaceBG_Mat
+    // sphere at high altitude disappears when the camera is outside it instead
+    // of drawing its interior as coarse polygons over the enclosing dome.
+    gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CW);
+    gl.useProgram(skyProg);
+    gl.uniformMatrix4fv(U.sky.vp, false, viewProj);
+    gl.uniform3fv(U.sky.camPos, camEye);
+    gl.uniform1f(U.sky.time, performance.now() / 1000);
+    gl.uniform3fv(U.sky.sunDir, skyMesh.header.sunDir);
+    gl.uniform3fv(U.sky.sunRadiance, skyMesh.header.sunRadiance);
+    gl.uniform1f(U.sky.outputGamma, 1.0 / 2.2);
+    setFogUniforms(U.sky, camEye);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, skyTex.cloud);
+    gl.uniform1i(U.sky.cloudMask, 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, skyTex.cloudNormal);
+    gl.uniform1i(U.sky.cloudNormal, 1);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, skyTex.stars);
+    gl.uniform1i(U.sky.stars, 2);
+    gl.bindVertexArray(skyMesh.vao);
+    for (const dome of [skyMesh.header.main, skyMesh.header.secondary]) {
+      const p = dome.params;
+      gl.uniformMatrix4fv(U.sky.model, false, dome.model);
+      gl.uniform1f(U.sky.speed, p.speed);
+      gl.uniform3fv(U.sky.horizon, p.horizonColor);
+      gl.uniform3fv(U.sky.zenith, p.zenithColor);
+      gl.uniform1f(U.sky.cloudBrightness, p.cloudBrightness);
+      gl.uniform1f(U.sky.cloudDarkness, p.cloudDarkness);
+      gl.uniform1f(U.sky.cloudOpacity, p.cloudOpacity);
+      gl.uniform1f(U.sky.rimBrightness, p.rimBrightness);
+      gl.uniform1f(U.sky.skyBrightness, p.skyBrightness);
+      gl.uniform1f(U.sky.starTiling, p.starTiling);
+      gl.uniform3fv(U.sky.rimColor, p.rimColor);
+      gl.uniform1f(U.sky.rimColorAlpha, p.rimColorAlpha);
+      gl.uniform3fv(U.sky.starColor, p.starColor);
+      gl.uniform1f(U.sky.starColorAlpha, p.starColorAlpha);
+      gl.uniform3fv(U.sky.sunColor, p.sunColor);
+      gl.uniform1f(U.sky.sunColorAlpha, p.sunColorAlpha);
+      gl.uniform1f(U.sky.starsEnabled, p.stars);
+      gl.uniform1f(U.sky.largeSun, p.largeSun);
+      gl.drawElements(gl.TRIANGLES, skyMesh.count, gl.UNSIGNED_SHORT, 0);
+    }
+    gl.disable(gl.CULL_FACE);
+    gl.depthMask(true);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, textures.lm_avg);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, textures.lm_dir);
+    gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, textures.cube ? textures.cube.Level_02 : null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.useProgram(basicProg);
+  }
+
   if (staticTransDraws.length) {
     gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
     for (const d of staticTransDraws) applyBasic(d);
@@ -3295,7 +3932,13 @@ function renderFrame(dt) {
   gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
   gl.uniform1f(U.basic.alphaTest, 0.0);
   gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
-  gl.uniform3fv(U.basic.light, lightDir);
+  gl.uniform3fv(U.basic.light, SUN_DIR);
+  gl.uniform3fv(U.basic.emissive, [0, 0, 0]);
+  gl.uniform1f(U.basic.authSun, 0.0);
+  gl.uniform1f(U.basic.vlm, 0.0);
+  gl.uniform1f(U.basic.hasShadow, 0.0);
+  gl.uniform1f(U.basic.useNormal, 0.0);
+  gl.uniform1f(U.basic.useDetail, 0.0);
   gl.uniform1i(U.basic.tex, 0);
   gl.activeTexture(gl.TEXTURE0);
   for (const p of physicsProps) {
@@ -3404,6 +4047,12 @@ function renderFrame(dt) {
       gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
       gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
       gl.uniform3fv(U.basic.light, lightDir);
+      gl.uniform3fv(U.basic.emissive, [0, 0, 0]);
+      gl.uniform1f(U.basic.authSun, 0.0);
+      gl.uniform1f(U.basic.vlm, 0.0);
+      gl.uniform1f(U.basic.hasShadow, 0.0);
+      gl.uniform1f(U.basic.useNormal, 0.0);
+      gl.uniform1f(U.basic.useDetail, 0.0);
       gl.uniform1f(U.basic.alphaTest, 0.0);
       gl.uniform1i(U.basic.tex, 0);
       gl.bindVertexArray(goatModel.subs[0].vao);
@@ -3451,7 +4100,7 @@ function animate(now) {
 }
 
 async function init() {
-  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta] = await Promise.all([
+  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta, skyAb] = await Promise.all([
     fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
     fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
     fetch('assets/goat_rig.json').then(r => { if (!r.ok) throw new Error('goat_rig.json ' + r.status); return r.json(); }),
@@ -3459,6 +4108,7 @@ async function init() {
     fetch('assets/goat_ragdoll.json').then(r => { if (!r.ok) throw new Error('goat_ragdoll.json ' + r.status); return r.json(); }),
     fetch('assets/authentic_props.json').then(r => { if (!r.ok) throw new Error('authentic_props.json ' + r.status); return r.json(); }),
     fetch('assets/audio_meta.json').then(r => { if (!r.ok) throw new Error('audio_meta.json ' + r.status); return r.json(); }),
+    fetch('assets/sky.bin').then(r => { if (!r.ok) throw new Error('sky.bin ' + r.status); return r.arrayBuffer(); }),
   ]);
   state.audio.meta = audioMeta;
   scene = parseScene(ab);
@@ -3490,15 +4140,25 @@ async function init() {
   const lmAtlases = await Promise.all([
     loadTexture('assets/lm_avg.webp', [0,0,0,255], 0.0, false, false),
     loadTexture('assets/lm_dir.webp', [0,0,0,255], 0.0, false, false),
+    loadTexture('assets/lm_shadow.webp', [255,255,255,255], 0.0, false, false),
   ]);
   textures.lm_avg = lmAtlases[0];
   textures.lm_dir = lmAtlases[1];
+  textures.lm_shadow = lmAtlases[2];
   // Authentic UE3 reflection cubemaps (2x3 face atlases, no vertical flip: D3D face layout)
   const cubeTex = await Promise.all([
     loadTexture('assets/tex/Level_02_cube.webp', [128,128,128,255], 0.0, false, true),
     loadTexture('assets/tex/Metal_TexCube_02_cube.webp', [128,128,128,255], 0.0, false, true),
   ]);
   textures.cube = { Level_02: cubeTex[0], Metal_TexCube_02: cubeTex[1] };
+  // Authentic SM_SkySphere geometry + procedurally-authored afternoon/space skies.
+  skyMesh = parseSky(skyAb);
+  const skyTexes = await Promise.all([
+    loadTexture(skyMesh.header.textures.cloud, [128,128,128,255], 0.0, false, true),
+    loadTexture(skyMesh.header.textures.cloudNormal, [128,128,255,255], 0.0, false, true),
+    loadTexture(skyMesh.header.textures.stars, [0,0,0,255], 0.0, false, true),
+  ]);
+  skyTex = { cloud: skyTexes[0], cloudNormal: skyTexes[1], stars: skyTexes[2] };
   state.lmAtlasNoMip = true;
   // Real authored prop actors become the dynamic physics bodies before merged
   // static draws are built, so their static copies are excluded (no duplicates).
@@ -3595,6 +4255,22 @@ async function init() {
       requiresExponent: Math.ceil(Math.log2(Math.max(1, state.sceneMaxCoord || 1))),
     };
   };
+  window.__lodInfo = () => {
+    const eye = state.lastCamera ? state.lastCamera.eye : [0, 0, 0];
+    const fovRatio = (state.hfov * 180 / Math.PI) / 70;
+    return (lodActors || []).map(la => {
+      let dx = 0, dy = 0, dz = 0;
+      if (eye[0] < la.min[0]) dx = la.min[0] - eye[0]; else if (eye[0] > la.max[0]) dx = eye[0] - la.max[0];
+      if (eye[1] < la.min[1]) dy = la.min[1] - eye[1]; else if (eye[1] > la.max[1]) dy = eye[1] - la.max[1];
+      if (eye[2] < la.min[2]) dz = la.min[2] - eye[2]; else if (eye[2] > la.max[2]) dz = eye[2] - la.max[2];
+      return {
+        mesh: la.mesh, src: la.src, currentLevel: la.current,
+        surfaceDistance: +((Math.sqrt(dx*dx + dy*dy + dz*dz) * fovRatio).toFixed(2)),
+        threshold: +(la.maxRange * la.ratio / la.count).toFixed(2),
+        maxRange: la.maxRange, draw0: la.draw0.length, draw1: la.draw1.length,
+      };
+    });
+  };
   window.__cameraInfo = () => ({
     yawDeg: state.camYaw * 180 / Math.PI,
     pitchDeg: state.camPitch * 180 / Math.PI,
@@ -3688,6 +4364,7 @@ async function init() {
     return { index: p.index, cat: p.cat, audioKey: p.audioKey, active: state.active.has(p.index) };
     };
   window.__padCatalog = () => padList.map(p => ({ index: p.index, cat: p.cat, audioKey: p.audioKey, gu: p.gu, gv: p.gv }));
+  window.__togglePad = (idx) => triggerPadByIndex(idx, 'eval');
   window.__resetSpawn = (keepActive) => {
     state.goat.x = state.spawnX; state.goat.z = state.spawnZ; state.goat.y = 0; state.goat.vx = 0; state.goat.vz = 0; state.goat.vy = 0;
     state.supportTop = querySupport(state.goat.x, state.goat.z, 200) ?? state.supportTop;
@@ -3801,8 +4478,37 @@ async function init() {
       const mats = ca.map(a => a.mats && a.mats[0] ? { tex: a.mats[0].tex || null, uvScale: a.mats[0].uvs || [1, 1] } : null);
       const sofaLm = !!(scene.meshes.Sofa_01 && scene.meshes.Sofa_01.hasSeparateLmUv);
       const armLm = !!(scene.meshes.Armchair_01 && scene.meshes.Armchair_01.hasSeparateLmUv);
-      const ok = ca.length === 2 && mats.every(m => m && m.tex === 'Bed_Fabric2' && m.uvScale[0] === 4 && m.uvScale[1] === 4) && sofaLm && armLm;
-      return { actors: ca.length, materials: mats, sofaSeparateLmUv: sofaLm, armchairSeparateLmUv: armLm, ok };
+      // Audit all furniture/room meshes whose authored geometry has multiple material
+      // slots (scene-geometry.json flat indices repartitioned from scene.json subMeshes).
+      const furniture = {};
+      for (const mn of ['Sofa_01','Armchair_01','Dining_Chair','Hylla','Skop_01','Lamp','Ceiling_Lamp_01','TVset_01','Speakers_02','Goat_01','Goat_02']) {
+        const acts = scene.header.actors.filter(a => a.mesh === mn);
+        const mesh = scene.meshes[mn];
+        if (!mesh || !acts.length) continue;
+        const a = acts[0];
+        furniture[mn] = {
+          actors: acts.length,
+          subs: mesh.subs.map(sm => {
+            const m = (a.mats && (a.mats[sm.mat] || a.mats[0])) || {};
+            return { mat: sm.mat, tex: m.tex || null, uvs: m.uvs || [1, 1], color: m.color || null };
+          }),
+        };
+      }
+      const f = furniture;
+      const slot = (mn, i, tex, col) => f[mn] && f[mn].subs[i] && f[mn].subs[i].tex === tex &&
+        (col === undefined || (f[mn].subs[i].color && f[mn].subs[i].color.every((v, k) => Math.abs(v - col[k]) < 1e-4)));
+      const chairMesh = scene.meshes.Dining_Chair;
+      const furnitureOk = !!(
+        f.Hylla && f.Hylla.subs.length === 2 && slot('Hylla', 0, 'Wood') && slot('Hylla', 1, 'Wood_Panel_01') &&
+        f.Hylla.subs[0].uvs[0] === 2 &&
+        f.Skop_01 && f.Skop_01.subs.length === 2 && slot('Skop_01', 0, 'Wood_Panel_01') && slot('Skop_01', 1, null, [0.02, 0.02, 0.025]) &&
+        chairMesh && chairMesh.subs.length === 2 &&
+        f.Goat_01 && f.Goat_01.subs.length === 2 && slot('Goat_01', 0, 'Furniture_Wood') && slot('Goat_01', 1, 'VincentVanGoat_01') &&
+        f.Goat_02 && f.Goat_02.subs.length === 2 && slot('Goat_02', 1, 'VincentVanGoat_02') &&
+        f.Ceiling_Lamp_01 && f.Ceiling_Lamp_01.subs.length === 2 && slot('Ceiling_Lamp_01', 1, null, [0.99181, 1, 0.4])
+      );
+      const ok = !!(ca.length === 2 && mats.every(m => m && m.tex === 'Bed_Fabric2' && m.uvScale[0] === 4 && m.uvScale[1] === 4) && sofaLm && armLm && furnitureOk);
+      return { actors: ca.length, materials: mats, sofaSeparateLmUv: sofaLm, armchairSeparateLmUv: armLm, furniture, furnitureOk, ok };
     })(),
   });
   window.__ragdollInfo = () => {
@@ -3930,7 +4636,7 @@ parseScene = function(arrayBuffer) {
     gl.bindVertexArray(null);
     meshes[name] = { vcount: m.vcount, arrays, subs, posData: pos, nrmData: nrm, uvData: uv, lmUvData: lmuv, tanData: tan, hasSeparateLmUv: !!m.lmuv };
   }
-  return { header, meshes };
+  return { header, meshes, buf: arrayBuffer, base };
 };
 
 init().catch(err => {
