@@ -1551,6 +1551,7 @@ function togglePad(p, source) {
 function triggerPadByIndex(i, source) {
   return togglePad(padList[i], source);
 }
+const schedColPad = new Int32Array(8);
 function schedulerTick() {
   const a = state.audio;
   if (!a.ctx || a.ctx.state !== 'running') return;
@@ -1563,9 +1564,17 @@ function schedulerTick() {
   if (!a.columnLog) a.columnLog = [];
   const now = a.ctx.currentTime;
   const horizon = now + 0.20;
+  // Allocation-free per-column active-pad lookup (one plain scan, no Set
+  // iterators in this 20 Hz timer; avoids GC slices during gameplay).
+  for (let col = 0; col < 8; col++) schedColPad[col] = -1;
+  for (let i = 0, n = padList.length; i < n; i++) {
+    if (!state.active.has(i)) continue;
+    const q = padList[i];
+    if (q && q.gv >= 0 && q.gv < 8 && schedColPad[q.gv] < 0) schedColPad[q.gv] = i;
+  }
   for (let col = 0; col < 8; col++) {
-    let p = null;
-    for (const idx of state.active) { const q = padList[idx]; if (q && q.gv === col) { p = q; break; } }
+    const pi = schedColPad[col];
+    const p = pi >= 0 ? padList[pi] : null;
     if (!p) {
       // cN = 0: Kismet no longer polls this column, so a non-looping cue
       // finishes naturally (no restart loop); retire the finished voice so a
@@ -1867,8 +1876,9 @@ function updateRagdollGame(dt) {
       // app world +x = solver -x, app world +z = solver +z (see startRagdollFromVelocity)
       cr.velocity.x -= cdx * dv;
       cr.velocity.z += cdz * dv;
-      state.ragdollControl.lastDv = [-(cdx * dv), 0, cdz * dv];
-      state.ragdollControl.lastDir = [cdx, cdz];
+      const ldv = state.ragdollControl.lastDv, ldir = state.ragdollControl.lastDir;
+      ldv[0] = -(cdx * dv); ldv[1] = 0; ldv[2] = cdz * dv;
+      ldir[0] = cdx; ldir[1] = cdz;
     }
     ctl.step(h);
     state.ragdollAccum -= h;
@@ -1935,7 +1945,7 @@ function applyRagdollPose() {
   sc.mount.elements[12] = -sc.mount.elements[12];
   ctl.setMount(sc.mount);
   ctl.writePose();
-  const qa = [0, 0, 0, 0];
+  const qa = _ragQ4;
   for (let i = 0; i < ps.length; i++) {
     const b = ps[i];
     qa[0] = b.quaternion.x; qa[1] = b.quaternion.y; qa[2] = b.quaternion.z; qa[3] = b.quaternion.w;
@@ -2191,7 +2201,8 @@ function setupTouchControls() {
 // ---------- goat & pad gameplay ----------
 function findPadAt(x, z) {
   let best = null, bestD = 1e9;
-  for (const p of padList) {
+  for (let i = 0, n = padList.length; i < n; i++) {
+    const p = padList[i];
     const hx = Math.abs(p.sx) * 64 + 20, hz = Math.abs(p.sz) * 64 + 20;
     const dx = Math.max(0, Math.abs(x - p.x) - hx);
     const dz = Math.max(0, Math.abs(z - p.z) - hz);
@@ -2334,7 +2345,8 @@ function querySupport(x, z, maxTop, radius = 18) {
     const y = u * ay + v * by + w * cy;
     if (y <= maxTop && y > best) best = y;
   }
-  for (const o of c.boxes) {
+  for (let bi = 0, bn = c.boxes.length; bi < bn; bi++) {
+    const o = c.boxes[bi];
     if (o.y1 > maxTop || o.y1 <= best) continue;
     if (o.hx < 20 || o.hz < 20) continue;
     const dx = x - o.cx, dz = z - o.cz;
@@ -2354,42 +2366,10 @@ function resolveWorldXZ(obj, feetY) {
   let x = obj.x, z = obj.z;
   const topLimit = feetY + STEP_UP;
   const head = feetY + PAWN_HEIGHT;
-  const noteContact = (nx, nz, ny, top, pen, kind) => {
-    if (obj !== state.goat) return;
-    if (top <= feetY + 40) return;
-    if (kind === 'tri') {
-      // A wall is triangulated in vertical panels; the contacted triangle's
-      // own top is only one panel edge. Scan the local 512-unit grid cells for
-      // aligned wall triangles and take the real surface top so the
-      // mMaxStepOverWallBump/top transition is not triggered by a low sill.
-      const g = c.grid;
-      if (g) {
-        const CELL = g.CELL, ix = Math.floor(x / CELL), iz = Math.floor(z / CELL);
-        let bestTop = top;
-        for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
-          const arr = g.cells.get((ix + dx + 32768) * 65536 + (iz + dz + 32768));
-          if (!arr) continue;
-          for (let k = 0; k < arr.length; k++) {
-            const ti = arr[k];
-            const tnx = c.triNormals[ti * 3], tny = c.triNormals[ti * 3 + 1], tnz = c.triNormals[ti * 3 + 2];
-            if (Math.abs(tny) >= 0.5) continue;
-            if (tnx * nx + tnz * nz < 0.8) continue;
-            const bb = ti * 6;
-            if (c.triBounds[bb + 3] < x - 120 || c.triBounds[bb] > x + 120 ||
-                c.triBounds[bb + 5] < z - 120 || c.triBounds[bb + 2] > z + 120) continue;
-            const ty = c.triBounds[bb + 4];
-            if (ty > bestTop) bestTop = ty;
-          }
-        }
-        top = bestTop;
-      }
-    }
-    const prev = state.wallContact;
-    if (!prev || pen > prev.pen) state.wallContact = { nx, nz, ny, top, pen, kind };
-  };
   for (let iter = 0; iter < 3; iter++) {
     let pushed = false;
-    for (const o of c.boxes) {
+    for (let bi = 0, bn = c.boxes.length; bi < bn; bi++) {
+      const o = c.boxes[bi];
       if (o.y1 <= topLimit || o.y0 >= head) continue;
       const dx = x - o.cx, dz = z - o.cz;
       let u = dx * o.axx + dz * o.axz;
@@ -2415,7 +2395,7 @@ function resolveWorldXZ(obj, feetY) {
       x += wnx * pen;
       z += wnz * pen;
       const wl = Math.hypot(wnx, wnz) || 1;
-      noteContact(wnx / wl, wnz / wl, 0, o.y1, pen, 'box');
+      wallContactNote(c, obj, x, z, feetY, wnx / wl, wnz / wl, 0, o.y1, pen, 'box');
       state.collisionHits++;
       pushed = true;
     }
@@ -2482,7 +2462,7 @@ function resolveWorldXZ(obj, feetY) {
         pnx = dx / d; pnz = dz / d; pen = PAWN_RADIUS - d;
       }
       x += pnx * pen; z += pnz * pen;
-      noteContact(pnx, pnz, Math.abs(nrm[ti*3+1]), tb[bi+4], pen, 'tri');
+      wallContactNote(c, obj, x, z, feetY, pnx, pnz, Math.abs(nrm[ti*3+1]), tb[bi+4], pen, 'tri');
       if (obj.vx !== undefined) {
         const vn = obj.vx * pnx + obj.vz * pnz;
         if (vn < 0) { obj.vx -= vn * pnx; obj.vz -= vn * pnz; }
@@ -2494,6 +2474,107 @@ function resolveWorldXZ(obj, feetY) {
   }
   obj.x = x; obj.z = z;
 }
+// Build the authentic dynamic-prop draw list using the same cooked material
+// graph as static actors: per-actor vertex lightmaps / lightmap bindings,
+// dominant-sun shadow atlas, normal/detail maps, specular, and env lighting.
+// Positions/normals/tangents stay mesh-local; the per-frame model matrix applies
+// the exact cooked transform plus any physics displacement/rotation.
+function buildPropDraws(a, p, mesh) {
+  const draws = [];
+  if (!a) return draws;
+  const atlas = scene.header.lmAtlas || null;
+  const texByName = textures.byName || {};
+  const lmuv = mesh.lmUvData || mesh.uvData;
+  const vc = mesh.vcount;
+  let vlmData = null;
+  if (a.vlm && scene.buf) {
+    const bytes = new Uint8Array(scene.buf, scene.base + a.vlm.off, a.vlm.count * 7);
+    vlmData = {
+      A: bytes.subarray(0, a.vlm.count * 3),
+      B: bytes.subarray(a.vlm.count * 3, a.vlm.count * 6),
+      S: bytes.subarray(a.vlm.count * 6, a.vlm.count * 7),
+      count: a.vlm.count,
+    };
+  }
+  for (let si = 0; si < mesh.subs.length; si++) {
+    const sm = mesh.subs[si];
+    const m = (a.mats && (a.mats[si] || a.mats[0])) || {};
+    const subLm = a.subLm && a.subLm[si] ? a.subLm[si] : a.lm;
+    const cell = subLm && atlas ? atlas.cells[subLm.avg] : null;
+    const useLm = !!(cell && !vlmData);
+    const shName = subLm ? subLm.sh : null;
+    const shCell = shName && atlas ? atlas.cells[shName] : null;
+    const useSh = !!(shCell && !vlmData);
+    const lmu = new Float32Array(vc * 2), ls0 = new Float32Array(vc * 3), ls1 = new Float32Array(vc * 3);
+    const cellA = new Float32Array(vc * 4), shu = new Float32Array(vc * 2), shcell = new Float32Array(vc * 4);
+    const AW = atlas ? atlas.w : 1, AH = atlas ? atlas.h : 1;
+    const SW = (atlas && atlas.shadowW) || 1, SH = (atlas && atlas.shadowH) || 1;
+    const csx = subLm ? subLm.cs[0] : 1, csy = subLm ? subLm.cs[1] : 1;
+    const cbx = subLm ? subLm.cb[0] : 0, cby = subLm ? subLm.cb[1] : 0;
+    const s0 = subLm ? subLm.s0 : [0, 0, 0], s1 = subLm ? subLm.s1 : [0, 0, 0];
+    const scsx = subLm && subLm.shcs ? subLm.shcs[0] : 1, scsy = subLm && subLm.shcs ? subLm.shcs[1] : 1;
+    const scbx = subLm && subLm.shcb ? subLm.shcb[0] : 0, scby = subLm && subLm.shcb ? subLm.shcb[1] : 0;
+    for (let i = 0; i < vc; i++) {
+      if (vlmData && i < vlmData.count) {
+        ls0[i*3] = vlmData.A[i*3] / 255; ls0[i*3+1] = vlmData.A[i*3+1] / 255; ls0[i*3+2] = vlmData.A[i*3+2] / 255;
+        ls1[i*3] = vlmData.B[i*3] / 255; ls1[i*3+1] = vlmData.B[i*3+1] / 255; ls1[i*3+2] = vlmData.B[i*3+2] / 255;
+        cellA[i*4] = vlmData.S[i] / 255;
+      } else if (useLm) {
+        const au = lmuv[i*2], av = lmuv[i*2+1];
+        let lx = au * csx + cbx, ly = csy * (1.0 - av) + cby;
+        lx = lx < 0 ? 0 : (lx > 1 ? 1 : lx); ly = ly < 0 ? 0 : (ly > 1 ? 1 : ly);
+        lmu[i*2] = (cell[0] + lx * cell[2]) / AW;
+        lmu[i*2+1] = (cell[1] + ly * cell[3]) / AH;
+        ls0[i*3] = s0[0]; ls0[i*3+1] = s0[1]; ls0[i*3+2] = s0[2];
+        ls1[i*3] = s1[0]; ls1[i*3+1] = s1[1]; ls1[i*3+2] = s1[2];
+        cellA[i*4] = cell[0] / AW; cellA[i*4+1] = cell[1] / AH;
+        cellA[i*4+2] = (cell[0] + cell[2]) / AW; cellA[i*4+3] = (cell[1] + cell[3]) / AH;
+      }
+      if (useSh && shCell) {
+        const au = lmuv[i*2], av = lmuv[i*2+1];
+        let sx = au * scsx + scbx, sy = scsy * (1.0 - av) + scby;
+        sx = sx < 0 ? 0 : (sx > 1 ? 1 : sx); sy = sy < 0 ? 0 : (sy > 1 ? 1 : sy);
+        shu[i*2] = (shCell[0] + sx * shCell[2]) / SW;
+        shu[i*2+1] = (shCell[1] + sy * shCell[3]) / SH;
+        shcell[i*4] = shCell[0] / SW; shcell[i*4+1] = shCell[1] / SH;
+        shcell[i*4+2] = (shCell[0] + shCell[2]) / SW; shcell[i*4+3] = (shCell[1] + shCell[3]) / SH;
+      }
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    for (const [loc, buf, size, type, norm] of mesh.arrays) {
+      if (loc === 3) continue; // computed atlas-space lightmap UVs below
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, type || gl.FLOAT, !!norm, 0, 0);
+    }
+    const bindF = (loc, arr, size) => {
+      const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    };
+    bindF(3, lmu, 2); bindF(4, ls0, 3); bindF(5, ls1, 3);
+    bindF(7, cellA, 4); bindF(8, shu, 2); bindF(9, shcell, 4);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sm.ibo);
+    gl.bindVertexArray(null);
+    const env = (a.src !== undefined && scene.header.env) ? (scene.header.env[String(a.src)] || null) : null;
+    draws.push({
+      vao, count: sm.count, type: sm.type,
+      color: p.color || [1, 1, 1], tex: p.tex, uvScale: p.uvScale || [1, 1],
+      additive: false, masked: false, shade: 1.0, opacity: 1.0,
+      reflTex: null, reflMode: 0.0, reflScale: [0, 0, 0],
+      specColor: p.specColor || [0, 0, 0], specPow: p.specPow !== undefined ? p.specPow : 15.0,
+      emissive: m.em ? [m.em[0], m.em[1], m.em[2]] : [0, 0, 0],
+      normalTex: m.ntex ? (texByName[m.ntex] || null) : null,
+      detailTex: m.dtex ? (texByName[m.dtex] || null) : null,
+      normalScale: m.nuv || [1, 1], detailScale: m.duv || [3, 3],
+      authSun: env ? 1.0 : 0.0, env, vlm: !!vlmData, hasShadow: useSh,
+      sunRel: a.sunRel !== undefined ? a.sunRel : 1.0,
+      lighting: vlmData ? 'vlm' : (useLm ? 'lightmap' : 'basic'),
+    });
+  }
+  return draws;
+}
 function initPhysicsProps(defs) {
   // Dynamic bodies are the real Level_MMO_Launchpad prop actors mined by
   // tools/build_authentic_props.py (paperboxes, papers, Thermos_02, Tools_Book_02)
@@ -2502,6 +2583,7 @@ function initPhysicsProps(defs) {
   physicsProps = (defs || []).map((d) => {
     const mesh = scene.meshes[d.mesh];
     if (!mesh || !d.model) return null;
+    let matchedActor = null;
     for (let ai = 0; ai < scene.header.actors.length; ai++) {
       const ha = scene.header.actors[ai];
       if (ha.mesh !== d.mesh) continue;
@@ -2509,7 +2591,7 @@ function initPhysicsProps(defs) {
       for (let k = 0; k < 16; k++) {
         if (Math.abs(ha.model[k] - d.model[k]) > 1e-3) { same = false; break; }
       }
-      if (same) { state.authenticPropActorIdx.add(ai); break; }
+      if (same) { matchedActor = ha; state.authenticPropActorIdx.add(ai); break; }
     }
     const bb = meshBBox(mesh);
     const M = d.model;
@@ -2527,34 +2609,39 @@ function initPhysicsProps(defs) {
     const sizeY = mxy - mny;
     const r = Math.max(40, Math.min(2500, Math.max(mxx - mnx, mxz - mnz) * 0.42));
     const m = d.mats || {};
-    // Keep the exact authored world transform. Only use a collision support
-    // surface as the rest floor if it is actually at this actor's base; the room
-    // floor slab is ~13k below the authored desk props.
+    // Keep the exact authored world transform. The cooked desk props intersect
+    // Desk_01 by ~20 u in the authored map; never pop them upward on init. Only
+    // lower restY if a real support sits below the authored base.
     const sup = querySupport(cx, cz, mny + 40, 30);
     const nearSup = sup !== null && Math.abs(sup - mny) <= 400;
-    const restY = nearSup ? sup + sizeY / 2 : cy;
+    const restY = nearSup ? Math.min(cy, sup + sizeY / 2) : cy;
     const tex = m.tex ? ((textures.byName || {})[m.tex] || textures[m.tex] || null) : null;
-    return {
+    const prop = {
       sourceExport: d.sourceExport, meshName: d.mesh, mesh, model: new Float32Array(M),
       tex, color: m.color || [1, 1, 1], uvScale: m.uvs || [1, 1],
       specColor: m.sc || [0, 0, 0], specPow: m.sp !== undefined ? m.sp : 15.0,
       baseX: cx, baseY: cy, baseZ: cz, x: cx, y: restY, z: cz,
       restY, r, halfH: sizeY / 2,
       vx: 0, vy: 0, vz: 0, ang: 0, angVel: 0, awake: false,
+      draws: buildPropDraws(matchedActor, { tex, color: m.color || [1, 1, 1], uvScale: m.uvs || [1, 1], specColor: m.sc || [0, 0, 0], specPow: m.sp !== undefined ? m.sp : 15.0 }, mesh),
     };
+    return prop;
   }).filter(Boolean);
   state.physicsBodies = physicsProps.length;
   state.authoredPhysicsProps = physicsProps.map(p => ({
     sourceExport: p.sourceExport, mesh: p.meshName,
     authoredCenter: [+p.baseX.toFixed(3), +p.baseY.toFixed(3), +p.baseZ.toFixed(3)],
     radius: +p.r.toFixed(2), restY: +p.restY.toFixed(3), hasTexture: !!p.tex,
+    lighting: p.draws && p.draws[0] ? p.draws[0].lighting : null,
+    drawCount: p.draws ? p.draws.length : 0,
   }));
 }
 function updatePhysics(dt) {
   const g = state.goat;
   const gx = g.x, gy = state.groundY + g.y + 55, gz = g.z;
   const goatR = state.ragdoll ? 90 : 120;
-  for (const p of physicsProps) {
+  for (let pi = 0, pn = physicsProps.length; pi < pn; pi++) {
+    const p = physicsProps[pi];
     const dx = p.x - gx, dy = p.y - gy, dz = p.z - gz;
     const dist = Math.hypot(dx, dy, dz);
     const rr = p.r + goatR;
@@ -3123,11 +3210,12 @@ function buildDancer(data) {
     }
   }
   const restLocal = bones.map(b => mat4FromTQ(b.position[0], b.position[1], b.position[2], b.quaternion));
+  const worlds = bones.map(() => new Float32Array(16));
   function computeBoneWorld(locals) {
-    const worlds = new Array(n);
     for (let i = 0; i < n; i++) {
       const p = bones[i].parent;
-      worlds[i] = (i === 0 || p < 0 || p >= i) ? locals[i] : mat4Multiply(worlds[p], locals[i]);
+      if (i === 0 || p < 0 || p >= i) worlds[i].set(locals[i]);
+      else mat4Multiply(worlds[p], locals[i], worlds[i]);
     }
     return worlds;
   }
@@ -3255,11 +3343,12 @@ function buildGoatRig(data) {
   const bones = data.bones;
   const n = bones.length;
   const restLocal = bones.map(b => mat4FromTQ(b.position[0], b.position[1], b.position[2], b.quaternion));
-  const worlds = new Array(n);
+  const worlds = bones.map(() => new Float32Array(16));
   function computeBoneWorld(locals) {
     for (let i = 0; i < n; i++) {
       const p = bones[i].parent;
-      worlds[i] = (i === 0 || p < 0 || p >= i) ? locals[i] : mat4Multiply(worlds[p], locals[i]);
+      if (i === 0 || p < 0 || p >= i) worlds[i].set(locals[i]);
+      else mat4Multiply(worlds[p], locals[i], worlds[i]);
     }
   }
   computeBoneWorld(restLocal);
@@ -3475,7 +3564,7 @@ function computeViews() {
   views.window = { eye: [40000, 20000, 120000], target: [30000, 20000, 320000] };
   // Authentic desk prop cluster at authored transforms (Thermos_02, Tools_Book_02,
   // paperboxes, papers); no staged props near the board.
-  views.authentic_props = { eye: [30000, 3500, -6000], target: [25500, 300, -1800] };
+  views.authentic_props = { eye: [42000, 9500, -16000], target: [25500, 500, -1800] };
   // room scale overview
   {
     let mnx = 1e9, mxx = -1e9, mnz = 1e9, mxz = -1e9;
@@ -3578,6 +3667,7 @@ function goatEllipsoidNorm(px, py, pz, g, baseY) {
   const ly = py - (baseY + 62);
   return Math.sqrt((lf / 96) ** 2 + (ly / 74) ** 2 + (lr / 56) ** 2);
 }
+const _camClip = { dist: 0, clippedWorld: false, clippedGoat: false, goatStandoff: 0, worldClear: 0, requested: 0 };
 function clipOrbitalBoom(target, dirx, diry, dirz, reqDist, g, baseY) {
   const maxLen = Math.max(reqDist, CAM_STANDOFF_LEN);
   let worldClear = maxLen;
@@ -3606,14 +3696,13 @@ function clipOrbitalBoom(target, dirx, diry, dirz, reqDist, g, baseY) {
   }
   const want = Math.max(reqDist, minGoat);
   const effective = Math.min(worldClear, want);
-  return {
-    dist: effective,
-    clippedWorld: clippedWorld && worldClear < want - 0.01,
-    clippedGoat: minGoat > reqDist + 0.01 && effective >= minGoat - 0.01,
-    goatStandoff: minGoat,
-    worldClear,
-    requested: reqDist,
-  };
+  _camClip.dist = effective;
+  _camClip.clippedWorld = clippedWorld && worldClear < want - 0.01;
+  _camClip.clippedGoat = minGoat > reqDist + 0.01 && effective >= minGoat - 0.01;
+  _camClip.goatStandoff = minGoat;
+  _camClip.worldClear = worldClear;
+  _camClip.requested = reqDist;
+  return _camClip;
 }
 
 // ---------- render loop ----------
@@ -3632,6 +3721,43 @@ const SUN_DIR = [0.21352655, 0.68988765, -0.69170908];
 const SUN_RAD = [3.5, 2.6575484, 1.9617470];
 const SKY_AMB = [0.0850692, 0.0724861, 0.1315874];
 const IDENTITY4 = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+const ZERO3 = new Float32Array([0, 0, 0]);
+const ENV_DIR_DEF = new Float32Array([0, 1, 0]);
+const ONE2 = new Float32Array([1, 1]);
+const DETAIL_DEF = new Float32Array([3, 3]);
+const _pw = new Float32Array(4);
+const _ragQ4 = new Float32Array(4);
+const _transDepthCmp = (a, b) => b._d2 - a._d2;
+function wallContactNote(c, obj, x, z, feetY, nx, nz, ny, top, pen, kind) {
+  if (obj !== state.goat) return;
+  if (top <= feetY + 40) return;
+  if (kind === 'tri') {
+    const g = c.grid;
+    if (g) {
+      const CELL = g.CELL, ix = Math.floor(x / CELL), iz = Math.floor(z / CELL);
+      let bestTop = top;
+      for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+        const arr = g.cells.get((ix + dx + 32768) * 65536 + (iz + dz + 32768));
+        if (!arr) continue;
+        for (let k = 0; k < arr.length; k++) {
+          const ti = arr[k];
+          const tnx = c.triNormals[ti * 3], tny = c.triNormals[ti * 3 + 1], tnz = c.triNormals[ti * 3 + 2];
+          if (Math.abs(tny) >= 0.5) continue;
+          if (tnx * nx + tnz * nz < 0.8) continue;
+          const bb = ti * 6;
+          if (c.triBounds[bb + 3] < x - 120 || c.triBounds[bb] > x + 120 ||
+              c.triBounds[bb + 5] < z - 120 || c.triBounds[bb + 2] > z + 120) continue;
+          const ty = c.triBounds[bb + 4];
+          if (ty > bestTop) bestTop = ty;
+        }
+      }
+      top = bestTop;
+    }
+  }
+  const prev = state.wallContact;
+  if (!prev) state.wallContact = { nx, nz, ny, top, pen, kind };
+  else if (pen > prev.pen) { prev.nx = nx; prev.nz = nz; prev.ny = ny; prev.top = top; prev.pen = pen; prev.kind = kind; }
+}
 
 
 // Authentic UE3 LegacyHeightFog pass (3 authored HeightFog actors from
@@ -3639,40 +3765,57 @@ const IDENTITY4 = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 // normalization follow the captured Linux shader and old renderer port.
 const _fogState = {
   scale: new Float32Array(3), ext: new Float32Array(3), start: new Float32Array(3),
-  minH: new Float32Array(3), maxH: new Float32Array(3), col: new Float32Array(9), count: 0,
+  minH: new Float32Array(3), maxH: new Float32Array(3),
+  col0: new Float32Array(3), col1: new Float32Array(3), col2: new Float32Array(3), count: 0,
 };
 const _camFwd = new Float32Array(3);
+const _fogOrder = new Uint8Array(3);
+let _fogLayers = null;
+function fogLayers() {
+  if (_fogLayers !== null) return _fogLayers;
+  const raw = (skyMesh && skyMesh.header.heightFog) || [];
+  _fogLayers = raw.slice().sort((a, b) => b.height - a.height).slice(0, 3);
+  for (const L of _fogLayers) {
+    L._scale = Math.log2(Math.max(1e-8, Math.fround(1 - L.density)));
+    L._ext = L.extinctionDistance !== undefined ? L.extinctionDistance : 100000000;
+    L._start = Math.max(0, L.startDist || 0);
+    const br = L.lightBrightness || 0;
+    L._col = [
+      Math.pow(L.lightColor[0], 2.2) * br / Math.log(0.5),
+      Math.pow(L.lightColor[1], 2.2) * br / Math.log(0.5),
+      Math.pow(L.lightColor[2], 2.2) * br / Math.log(0.5),
+    ];
+  }
+  return _fogLayers;
+}
 function updateHeightFog(camEyeV, camTargetV) {
   let f = _camFwd;
   f[0] = camTargetV[0] - camEyeV[0]; f[1] = camTargetV[1] - camEyeV[1]; f[2] = camTargetV[2] - camEyeV[2];
   const fl = Math.hypot(f[0], f[1], f[2]) || 1;
   f[0] /= fl; f[1] /= fl; f[2] /= fl;
-  const raw = (skyMesh && skyMesh.header.heightFog) || [];
-  if (!raw.length) { _fogState.count = 0; return; }
-  const layers = raw.slice().sort((a, b) => b.height - a.height).slice(0, 3);
+  const layers = fogLayers();
+  if (!layers.length) { _fogState.count = 0; return; }
   const n = layers.length;
-  const ordered = [];
   const camY = camEyeV[1];
+  let count = 0;
   for (let asc = n - 1; asc >= 0; asc--) {
     if (layers[asc].height > camY) {
-      for (let dsc = 0; dsc <= asc; dsc++) ordered.push(dsc);
+      for (let dsc = 0; dsc <= asc; dsc++) _fogOrder[count++] = dsc;
       break;
     }
-    ordered.push(asc);
+    _fogOrder[count++] = asc;
   }
-  for (let slot = 0; slot < ordered.length; slot++) {
-    const si = ordered[slot], L = layers[si];
-    _fogState.scale[slot] = Math.log2(Math.max(1e-8, Math.fround(1 - L.density)));
-    _fogState.ext[slot] = L.extinctionDistance !== undefined ? L.extinctionDistance : 100000000;
-    _fogState.start[slot] = Math.max(0, L.startDist || 0);
+  for (let slot = 0; slot < count; slot++) {
+    const si = _fogOrder[slot], L = layers[si];
+    _fogState.scale[slot] = L._scale;
+    _fogState.ext[slot] = L._ext;
+    _fogState.start[slot] = L._start;
     _fogState.minH[slot] = si + 1 < n ? layers[si + 1].height : -262144;
     _fogState.maxH[slot] = L.height;
-    const br = L.lightBrightness || 0;
-    for (let c = 0; c < 3; c++) {
-      _fogState.col[slot * 3 + c] = Math.pow(L.lightColor[c], 2.2) * br / Math.log(0.5);
-    }
+    const col = slot === 0 ? _fogState.col0 : (slot === 1 ? _fogState.col1 : _fogState.col2);
+    col[0] = L._col[0]; col[1] = L._col[1]; col[2] = L._col[2];
   }
-  _fogState.count = ordered.length;
+  _fogState.count = count;
 }
 function setFogUniforms(u, camEyeV) {
   gl.uniform3fv(u.camFwd, _camFwd);
@@ -3681,11 +3824,122 @@ function setFogUniforms(u, camEyeV) {
   gl.uniform3fv(u.fogStart, _fogState.start);
   gl.uniform3fv(u.fogMinH, _fogState.minH);
   gl.uniform3fv(u.fogMaxH, _fogState.maxH);
-  gl.uniform3fv(u.fogCol0, _fogState.col.subarray(0, 3));
-  gl.uniform3fv(u.fogCol1, _fogState.col.subarray(3, 6));
-  gl.uniform3fv(u.fogCol2, _fogState.col.subarray(6, 9));
+  gl.uniform3fv(u.fogCol0, _fogState.col0);
+  gl.uniform3fv(u.fogCol1, _fogState.col1);
+  gl.uniform3fv(u.fogCol2, _fogState.col2);
   gl.uniform1f(u.fogCount, _fogState.count);
   gl.uniform1f(u.camY, camEyeV[1]);
+}
+
+// Cache last uploaded basic-pass uniform values so consecutive static/actor
+// draws that share material state skip redundant WebGL calls (Firefox in-process
+// WebGL marshals every uniform call; ~57 draws share most of these per frame).
+const _bc = {
+  color: new Float32Array([NaN, NaN, NaN]), shade: NaN, alphaTest: NaN,
+  opacity: NaN, reflMode: NaN, reflScale: new Float32Array([NaN, NaN, NaN]),
+  specColor: new Float32Array([NaN, NaN, NaN]), specPow: NaN,
+  uvScale: new Float32Array([NaN, NaN]), emissive: new Float32Array([NaN, NaN, NaN]),
+  authSun: NaN, vlm: NaN, hasShadow: NaN, sun: new Float32Array([NaN, NaN, NaN]),
+  envDir: new Float32Array([NaN, NaN, NaN]), envRad: new Float32Array([NaN, NaN, NaN]),
+  envUp: new Float32Array([NaN, NaN, NaN]), envLo: new Float32Array([NaN, NaN, NaN]),
+  useNormal: NaN, useDetail: NaN, useTex: NaN, normalScale: new Float32Array([NaN, NaN]),
+  detailScale: new Float32Array([NaN, NaN]),
+};
+// Last bound texture per basic-pass sampler unit and last active unit. Cleared
+// at frame setup and after the sky pass changes unit 0/3 bindings.
+const _bs = { unit: 0, tex0: null, nrm: null, det: null, refl: null };
+function _u3(loc, c, v) {
+  const x = v[0], y = v[1], z = v[2];
+  if (c[0] === x && c[1] === y && c[2] === z) return;
+  c[0] = x; c[1] = y; c[2] = z;
+  gl.uniform3f(loc, x, y, z);
+}
+function _u2(loc, c, x, y) {
+  if (c[0] === x && c[1] === y) return;
+  c[0] = x; c[1] = y;
+  gl.uniform2f(loc, x, y);
+}
+function _invalidateBasicCache() {
+  for (const k in _bc) {
+    const c = _bc[k];
+    if (typeof c === 'number') _bc[k] = NaN;
+    else if (c.length === 2) { c[0] = NaN; c[1] = NaN; }
+    else { c[0] = NaN; c[1] = NaN; c[2] = NaN; }
+  }
+}
+const _sunTmp = new Float32Array(3);
+function applyBasicDraw(d) {
+  gl.bindVertexArray(d.vao);
+  _u3(U.basic.color, _bc.color, d.color);
+  let v = d.shade;
+  if (_bc.shade !== v) { _bc.shade = v; gl.uniform1f(U.basic.shade, v); }
+  v = d.masked ? 1.0 : 0.0;
+  if (_bc.alphaTest !== v) { _bc.alphaTest = v; gl.uniform1f(U.basic.alphaTest, v); }
+  v = d.opacity !== undefined ? d.opacity : 1.0;
+  if (_bc.opacity !== v) { _bc.opacity = v; gl.uniform1f(U.basic.opacity, v); }
+  v = d.reflMode || 0.0;
+  if (_bc.reflMode !== v) { _bc.reflMode = v; gl.uniform1f(U.basic.reflMode, v); }
+  _u3(U.basic.reflScale, _bc.reflScale, d.reflScale || ZERO3);
+  _u3(U.basic.specColor, _bc.specColor, d.specColor || ZERO3);
+  v = d.specPow || 15.0;
+  if (_bc.specPow !== v) { _bc.specPow = v; gl.uniform1f(U.basic.specPow, v); }
+  _u2(U.basic.uvScale, _bc.uvScale, d.uvScale[0], d.uvScale[1]);
+  _u3(U.basic.emissive, _bc.emissive, d.emissive || ZERO3);
+  v = d.authSun || 0.0;
+  if (_bc.authSun !== v) { _bc.authSun = v; gl.uniform1f(U.basic.authSun, v); }
+  v = d.vlm ? 1.0 : 0.0;
+  if (_bc.vlm !== v) { _bc.vlm = v; gl.uniform1f(U.basic.vlm, v); }
+  v = d.hasShadow ? 1.0 : 0.0;
+  if (_bc.hasShadow !== v) { _bc.hasShadow = v; gl.uniform1f(U.basic.hasShadow, v); }
+  const de = d.env;
+  if (de) {
+    const dom = d.sunRel === 0 ? 0 : (de.dom !== undefined ? de.dom : 1);
+    _sunTmp[0] = SUN_RAD[0] * dom; _sunTmp[1] = SUN_RAD[1] * dom; _sunTmp[2] = SUN_RAD[2] * dom;
+    _u3(U.basic.sunRadiance, _bc.sun, _sunTmp);
+    _u3(U.basic.envDir, _bc.envDir, de.dir || ENV_DIR_DEF);
+    _u3(U.basic.envRadiance, _bc.envRad, de.rad || ZERO3);
+    _u3(U.basic.envUpper, _bc.envUp, de.up);
+    _u3(U.basic.envLower, _bc.envLo, de.lo);
+  } else {
+    const sr = d.sunRel === 0 ? 0 : 1;
+    _sunTmp[0] = SUN_RAD[0] * sr; _sunTmp[1] = SUN_RAD[1] * sr; _sunTmp[2] = SUN_RAD[2] * sr;
+    _u3(U.basic.sunRadiance, _bc.sun, _sunTmp);
+  }
+  v = d.normalTex ? 1.0 : 0.0;
+  if (_bc.useNormal !== v) { _bc.useNormal = v; gl.uniform1f(U.basic.useNormal, v); }
+  v = d.detailTex ? 1.0 : 0.0;
+  if (_bc.useDetail !== v) { _bc.useDetail = v; gl.uniform1f(U.basic.useDetail, v); }
+  const ns = d.normalScale || ONE2, ds = d.detailScale || DETAIL_DEF;
+  _u2(U.basic.normalScale, _bc.normalScale, ns[0], ns[1]);
+  _u2(U.basic.detailScale, _bc.detailScale, ds[0], ds[1]);
+  if (d.normalTex) {
+    if (_bs.nrm !== d.normalTex) {
+      if (_bs.unit !== 4) { gl.activeTexture(gl.TEXTURE4); _bs.unit = 4; }
+      gl.bindTexture(gl.TEXTURE_2D, d.normalTex); _bs.nrm = d.normalTex;
+    }
+  }
+  if (d.detailTex) {
+    if (_bs.det !== d.detailTex) {
+      if (_bs.unit !== 5) { gl.activeTexture(gl.TEXTURE5); _bs.unit = 5; }
+      gl.bindTexture(gl.TEXTURE_2D, d.detailTex); _bs.det = d.detailTex;
+    }
+  }
+  if (d.reflTex) {
+    if (_bs.refl !== d.reflTex) {
+      if (_bs.unit !== 3) { gl.activeTexture(gl.TEXTURE3); _bs.unit = 3; }
+      gl.bindTexture(gl.TEXTURE_2D, d.reflTex); _bs.refl = d.reflTex;
+    }
+  }
+  if (d.tex) {
+    if (_bs.tex0 !== d.tex) {
+      if (_bs.unit !== 0) { gl.activeTexture(gl.TEXTURE0); _bs.unit = 0; }
+      gl.bindTexture(gl.TEXTURE_2D, d.tex); _bs.tex0 = d.tex;
+    }
+    if (_bc.useTex !== 1.0) { _bc.useTex = 1.0; gl.uniform1f(U.basic.useTex, 1.0); }
+  } else if (_bc.useTex !== 0.0) {
+    _bc.useTex = 0.0; gl.uniform1f(U.basic.useTex, 0.0);
+  }
+  gl.drawElements(gl.TRIANGLES, d.count, d.type, 0);
 }
 
 function renderFrame(dt) {
@@ -3730,7 +3984,10 @@ function renderFrame(dt) {
   const camDistNow = Math.hypot(camTarget[0] - camEye[0], camTarget[1] - camEye[1], camTarget[2] - camEye[2]);
   const nearPlane = Math.max(4, Math.min(40, camDistNow * 0.09));
   const proj = mat4Perspective(state.vfov, w / h, nearPlane, 260000, _proj);
-  state.lastCamera = { eye: [camEye[0], camEye[1], camEye[2]], target: [camTarget[0], camTarget[1], camTarget[2]], near: nearPlane, far: 260000 };
+  const lc = state.lastCamera || (state.lastCamera = { eye: [0, 0, 0], target: [0, 0, 0], near: 4, far: 260000 });
+  lc.eye[0] = camEye[0]; lc.eye[1] = camEye[1]; lc.eye[2] = camEye[2];
+  lc.target[0] = camTarget[0]; lc.target[1] = camTarget[1]; lc.target[2] = camTarget[2];
+  lc.near = nearPlane; lc.far = 260000;
   const camUp = (state.viewOverride && state.viewOverride.up) || UP;
   const view = mat4LookAt(camEye, camTarget, camUp, _view);
   // Rotation-only view: all vertex shaders subtract uCamPos in camera-relative
@@ -3747,11 +4004,11 @@ function renderFrame(dt) {
   gl.uniform3fv(U.basic.light, SUN_DIR);
   gl.uniform3fv(U.basic.camPos, camEye);
   gl.uniform3fv(U.basic.sunRadiance, SUN_RAD);
-  gl.uniform3fv(U.basic.envDir, [0, 1, 0]);
-  gl.uniform3fv(U.basic.envRadiance, [0, 0, 0]);
-  gl.uniform3fv(U.basic.envUpper, [0, 0, 0]);
-  gl.uniform3fv(U.basic.envLower, [0, 0, 0]);
-  gl.uniform3fv(U.basic.emissive, [0, 0, 0]);
+  gl.uniform3fv(U.basic.envDir, ENV_DIR_DEF);
+  gl.uniform3fv(U.basic.envRadiance, ZERO3);
+  gl.uniform3fv(U.basic.envUpper, ZERO3);
+  gl.uniform3fv(U.basic.envLower, ZERO3);
+  gl.uniform3fv(U.basic.emissive, ZERO3);
   gl.uniform1f(U.basic.authSun, 0.0);
   gl.uniform1f(U.basic.vlm, 0.0);
   gl.uniform1f(U.basic.hasShadow, 0.0);
@@ -3778,79 +4035,61 @@ function renderFrame(dt) {
   gl.activeTexture(gl.TEXTURE0);
   // Sort translucent glass back-to-front for stable alpha compositing.
   if (staticTransDraws.length > 1) {
-    for (const d of staticTransDraws) {
+    for (let ti = 0, tn = staticTransDraws.length; ti < tn; ti++) {
+      const d = staticTransDraws[ti];
       const dx = d.center[0] - camEye[0], dy = d.center[1] - camEye[1], dz = d.center[2] - camEye[2];
       d._d2 = dx * dx + dy * dy + dz * dz;
     }
-    staticTransDraws.sort((a, b) => b._d2 - a._d2);
+    staticTransDraws.sort(_transDepthCmp);
   }
-  const applyBasic = (d) => {
-    gl.bindVertexArray(d.vao);
-    gl.uniform3fv(U.basic.color, d.color);
-    gl.uniform1f(U.basic.shade, d.shade);
-    gl.uniform1f(U.basic.alphaTest, d.masked ? 1.0 : 0.0);
-    gl.uniform1f(U.basic.opacity, d.opacity !== undefined ? d.opacity : 1.0);
-    gl.uniform1f(U.basic.reflMode, d.reflMode || 0.0);
-    gl.uniform3fv(U.basic.reflScale, d.reflScale || [0, 0, 0]);
-    gl.uniform3fv(U.basic.specColor, d.specColor || [0, 0, 0]);
-    gl.uniform1f(U.basic.specPow, d.specPow || 15.0);
-    gl.uniform2f(U.basic.uvScale, d.uvScale[0], d.uvScale[1]);
-    gl.uniform3fv(U.basic.emissive, d.emissive || [0, 0, 0]);
-    gl.uniform1f(U.basic.authSun, d.authSun || 0.0);
-    gl.uniform1f(U.basic.vlm, d.vlm ? 1.0 : 0.0);
-    gl.uniform1f(U.basic.hasShadow, d.hasShadow ? 1.0 : 0.0);
-    const de = d.env;
-    if (de) {
-      const dom = d.sunRel === 0 ? 0 : (de.dom !== undefined ? de.dom : 1);
-      gl.uniform3f(U.basic.sunRadiance, SUN_RAD[0] * dom, SUN_RAD[1] * dom, SUN_RAD[2] * dom);
-      gl.uniform3fv(U.basic.envDir, de.dir || [0, 1, 0]);
-      gl.uniform3fv(U.basic.envRadiance, de.rad || [0, 0, 0]);
-      gl.uniform3fv(U.basic.envUpper, de.up);
-      gl.uniform3fv(U.basic.envLower, de.lo);
-    } else {
-      const sr = d.sunRel === 0 ? 0 : 1;
-      gl.uniform3f(U.basic.sunRadiance, SUN_RAD[0] * sr, SUN_RAD[1] * sr, SUN_RAD[2] * sr);
-    }
-    gl.uniform1f(U.basic.useNormal, d.normalTex ? 1.0 : 0.0);
-    gl.uniform1f(U.basic.useDetail, d.detailTex ? 1.0 : 0.0);
-    const ns = d.normalScale || [1, 1], ds = d.detailScale || [3, 3];
-    gl.uniform2f(U.basic.normalScale, ns[0], ns[1]);
-    gl.uniform2f(U.basic.detailScale, ds[0], ds[1]);
-    if (d.normalTex) {
-      gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, d.normalTex);
-    }
-    if (d.detailTex) {
-      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, d.detailTex);
-    }
-    if (d.normalTex || d.detailTex) gl.activeTexture(gl.TEXTURE0);
-    if (d.reflTex) { gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, d.reflTex); gl.activeTexture(gl.TEXTURE0); }
-    if (d.tex) {
-      gl.bindTexture(gl.TEXTURE_2D, d.tex);
-      gl.uniform1f(U.basic.useTex, 1.0);
-    } else {
-      gl.uniform1f(U.basic.useTex, 0.0);
-    }
-    gl.drawElements(gl.TRIANGLES, d.count, d.type, 0);
-  };
+  // Direct uniform defaults/texture binds above bypass applyBasicDraw caches.
+  _invalidateBasicCache();
+  _bs.unit = 0; _bs.tex0 = null; _bs.nrm = null; _bs.det = null; _bs.refl = null;
+  // UE3 models are single-sided: mirroring to app space makes front faces CW.
+  // Back-face culling removes hidden faces from closed opaque world/prop meshes
+  // (less GPU fill/vertex work); translucent glass/additive passes stay two-sided.
+  gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CW);
   // pass 0 opaque/masked, pass 1 sorted translucent glass (alpha blend, no depth write), pass 2 additive
-  for (const d of staticDraws) {
+  for (let di = 0, dn = staticDraws.length; di < dn; di++) {
+    const d = staticDraws[di];
     if (d.translucent || d.additive) continue;
-    applyBasic(d);
+    applyBasicDraw(d);
   }
   // UE3 CULL_DISTANCE_TO_BOUNDS LOD selection (hFOV / DefaultFOV 70 scaling).
-  if (lodActors.length) {
-    const fovRatio = (state.hfov * 180 / Math.PI) / 70;
-    for (const la of lodActors) {
-      let dx = 0, dy = 0, dz = 0;
-      if (camEye[0] < la.min[0]) dx = la.min[0] - camEye[0]; else if (camEye[0] > la.max[0]) dx = camEye[0] - la.max[0];
-      if (camEye[1] < la.min[1]) dy = la.min[1] - camEye[1]; else if (camEye[1] > la.max[1]) dy = camEye[1] - la.max[1];
-      if (camEye[2] < la.min[2]) dz = la.min[2] - camEye[2]; else if (camEye[2] > la.max[2]) dz = camEye[2] - la.max[2];
-      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) * fovRatio;
-      const level = dist >= la.maxRange * la.ratio / la.count ? 1 : 0;
-      la.current = level;
-      for (const d of (level === 1 ? la.draw1 : la.draw0)) applyBasic(d);
-    }
+  const fovRatio = (state.hfov * 180 / Math.PI) / 70;
+  for (let li = 0, ln = lodActors.length; li < ln; li++) {
+    const la = lodActors[li];
+    let dx = 0, dy = 0, dz = 0;
+    if (camEye[0] < la.min[0]) dx = la.min[0] - camEye[0]; else if (camEye[0] > la.max[0]) dx = camEye[0] - la.max[0];
+    if (camEye[1] < la.min[1]) dy = la.min[1] - camEye[1]; else if (camEye[1] > la.max[1]) dy = camEye[1] - la.max[1];
+    if (camEye[2] < la.min[2]) dz = la.min[2] - camEye[2]; else if (camEye[2] > la.max[2]) dz = camEye[2] - la.max[2];
+    const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) * fovRatio;
+    const level = dist >= la.maxRange * la.ratio / la.count ? 1 : 0;
+    la.current = level;
+    const ld = level === 1 ? la.draw1 : la.draw0;
+    for (let k = 0, kn = ld.length; k < kn; k++) applyBasicDraw(ld[k]);
   }
+
+  // Authentic dynamic props: real Level_MMO_Launchpad actors at authored
+  // transforms (or exact physics displacement) with their cooked materials,
+  // VLM/lightmap bindings and dominant-sun shadow data. Drawn with opaque world
+  // before sky/translucent so glass blends over them correctly.
+  for (let pi = 0, pn = physicsProps.length; pi < pn; pi++) {
+    const p = physicsProps[pi];
+    if (!p.draws || !p.draws.length) continue;
+    // T(center+delta) * RY(ang) * T(-baseCenter) * authoredModel
+    mat4Translate(-p.baseX, -p.baseY, -p.baseZ, _gScale);
+    mat4Multiply(_gScale, p.model, _gModel);
+    mat4RotateY(p.ang, _gRot);
+    mat4Multiply(_gRot, _gModel, _gR2);
+    mat4Translate(p.x, p.y, p.z, _gTrans);
+    mat4Multiply(_gTrans, _gR2, _gOut);
+    gl.uniformMatrix4fv(U.basic.model, false, _gOut);
+    const pd = p.draws;
+    for (let k = 0; k < pd.length; k++) applyBasicDraw(pd[k]);
+  }
+  gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
+  gl.disable(gl.CULL_FACE);
 
   // Authentic sky domes first as background (no depth); opaque world draws over them.
   if (skyMesh && skyTex) {
@@ -3875,7 +4114,9 @@ function renderFrame(dt) {
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, skyTex.stars);
     gl.uniform1i(U.sky.stars, 2);
     gl.bindVertexArray(skyMesh.vao);
-    for (const dome of [skyMesh.header.main, skyMesh.header.secondary]) {
+    const _domes = skyMesh.header;
+    for (let di = 0; di < 2; di++) {
+      const dome = di === 0 ? _domes.main : _domes.secondary;
       const p = dome.params;
       gl.uniformMatrix4fv(U.sky.model, false, dome.model);
       gl.uniform1f(U.sky.speed, p.speed);
@@ -3904,66 +4145,31 @@ function renderFrame(dt) {
     gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, textures.cube ? textures.cube.Level_02 : null);
     gl.activeTexture(gl.TEXTURE0);
     gl.useProgram(basicProg);
+    // Sky bound its own textures on units 0/1/2 and cube on 3.
+    _bs.unit = 0; _bs.tex0 = null; _bs.refl = null;
   }
 
   if (staticTransDraws.length) {
     gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
-    for (const d of staticTransDraws) applyBasic(d);
+    for (let ti = 0, tn = staticTransDraws.length; ti < tn; ti++) applyBasicDraw(staticTransDraws[ti]);
     gl.disable(gl.BLEND); gl.depthMask(true); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
-  for (const o of ledOverlayDraws) {
+  for (let oi = 0, on = ledOverlayDraws.length; oi < on; oi++) {
+    const o = ledOverlayDraws[oi];
     if (o.col > state.thermosStep) continue;
-    applyBasic(o.draw);
+    applyBasicDraw(o.draw);
   }
-  for (const d of staticDraws) {
+  for (let di = 0, dn = staticDraws.length; di < dn; di++) {
+    const d = staticDraws[di];
     if (!d.additive) continue;
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.depthMask(false);
-    applyBasic(d);
+    applyBasicDraw(d);
     gl.disable(gl.BLEND); gl.depthMask(true); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
   gl.uniform1f(U.basic.opacity, 1.0);
   gl.uniform1f(U.basic.reflMode, 0.0);
-  gl.uniform3fv(U.basic.reflScale, [0, 0, 0]);
-
-  // Authentic dynamic props: real Level_MMO_Launchpad actors at authored transforms
-  // (excluded from merged static draws so they can be pushed by the goat).
-  gl.useProgram(basicProg);
-  gl.uniform3fv(U.basic.specColor, [0, 0, 0]); gl.uniform1f(U.basic.specPow, 15.0);
-  gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
-  gl.uniform1f(U.basic.alphaTest, 0.0);
-  gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
-  gl.uniform3fv(U.basic.light, SUN_DIR);
-  gl.uniform3fv(U.basic.emissive, [0, 0, 0]);
-  gl.uniform1f(U.basic.authSun, 0.0);
-  gl.uniform1f(U.basic.vlm, 0.0);
-  gl.uniform1f(U.basic.hasShadow, 0.0);
-  gl.uniform1f(U.basic.useNormal, 0.0);
-  gl.uniform1f(U.basic.useDetail, 0.0);
-  gl.uniform1i(U.basic.tex, 0);
-  gl.activeTexture(gl.TEXTURE0);
-  for (const p of physicsProps) {
-    if (!p.mesh) continue;
-    // T(center+delta) * RY(ang) * T(-baseCenter) * authoredModel
-    mat4Translate(-p.baseX, -p.baseY, -p.baseZ, _gScale);
-    mat4Multiply(_gScale, p.model, _gModel);
-    mat4RotateY(p.ang, _gRot);
-    mat4Multiply(_gRot, _gModel, _gR2);
-    mat4Translate(p.x, p.y, p.z, _gTrans);
-    mat4Multiply(_gTrans, _gR2, _gOut);
-    gl.uniformMatrix4fv(U.basic.model, false, _gOut);
-    gl.uniform3fv(U.basic.color, p.color);
-    gl.uniform1f(U.basic.shade, 0.25);
-    gl.uniform2f(U.basic.uvScale, p.uvScale[0], p.uvScale[1]);
-    gl.uniform3fv(U.basic.specColor, p.specColor || [0, 0, 0]);
-    gl.uniform1f(U.basic.specPow, p.specPow || 15.0);
-    const sub = p.mesh.subs[0];
-    if (sub) {
-      if (p.tex) { gl.bindTexture(gl.TEXTURE_2D, p.tex); gl.uniform1f(U.basic.useTex, 1.0); }
-      else gl.uniform1f(U.basic.useTex, 0.0);
-      gl.bindVertexArray(p.mesh.subs[0].vao);
-      gl.drawElements(gl.TRIANGLES, sub.count, sub.type, 0);
-    }
-  }
+  gl.uniform3fv(U.basic.reflScale, ZERO3);
+  _bc.opacity = 1.0; _bc.reflMode = 0.0; _bc.reflScale[0] = 0; _bc.reflScale[1] = 0; _bc.reflScale[2] = 0;
 
   // Authentic extracted UE3 CasualMan dancing NPC (GPU skinning, Partyboy clip)
   if (dancer) {
@@ -3982,7 +4188,7 @@ function renderFrame(dt) {
     // project dancer bounds to screen for debug diagnostics
     const bb = dancer.bboxLocal;
     let minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
-    const pw = [0,0,0,0];
+    const pw = _pw;
     for (let ci = 0; ci < 8; ci++) {
       const bx = ci & 1 ? bb[3] : bb[0], by = ci & 2 ? bb[4] : bb[1], bz = ci & 4 ? bb[5] : bb[2];
       transformPoint(dancer.model, bx, by, bz, pw);
@@ -4000,7 +4206,8 @@ function renderFrame(dt) {
       const padPx = 0.06 * Math.max(maxx - minx, maxy - miny);
       const x0 = Math.max(0, Math.floor(minx - padPx)), y0 = Math.max(0, Math.floor(miny - padPx));
       const x1 = Math.min(w, Math.ceil(maxx + padPx)), y1 = Math.min(h, Math.ceil(maxy + padPx));
-      state.dancerScreenBBox = [x0, y0, x1 - x0, y1 - y0];
+      if (!state.dancerScreenBBox) state.dancerScreenBBox = [x0, y0, x1 - x0, y1 - y0];
+      else { state.dancerScreenBBox[0] = x0; state.dancerScreenBBox[1] = y0; state.dancerScreenBBox[2] = x1 - x0; state.dancerScreenBBox[3] = y1 - y0; }
     }
   }
 
@@ -4322,6 +4529,9 @@ async function init() {
     authoredCenter: [p.baseX, p.baseY, p.baseZ],
     x: p.x, y: p.y, z: p.z, r: p.r, ang: p.ang, awake: p.awake,
     hasTex: !!p.tex, meshKey: Object.keys(scene.meshes).find(k => scene.meshes[k] === p.mesh),
+    lighting: p.draws && p.draws[0] ? p.draws[0].lighting : null,
+    drawCount: p.draws ? p.draws.length : 0,
+    yOffsetFromAuthored: +(p.y - p.baseY).toFixed(3),
   }));
   window.__setView = setView;
   window.__collisionInfo = () => ({
