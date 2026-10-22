@@ -11,6 +11,35 @@ if (!gl) { loadingEl.textContent = 'WebGL2 is required'; throw new Error('no web
 const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic') || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
 const maxAniso = anisoExt ? Math.min(16, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) : 0;
 
+// Offscreen 32-bit floating-point depth target for reversed-Z rendering. The
+// default WebGL2 framebuffer has a 24-bit fixed-point depth buffer whose far
+// precision degrades as z^2/near, producing distance-dependent z-fighting on
+// distant shelf/pot/room surfaces at this map's ~100k-460k unit coordinates.
+// Reversed-Z (near=1, far=0) in float32 gives ~1/z precision at every distance
+// while keeping hardware early-Z (unlike gl_FragDepth logging).
+let sceneFbo = null, sceneFboColor = null, sceneFboDepth = null, sceneFboW = 0, sceneFboH = 0, sceneFboOk = false;
+function ensureSceneFbo(w, h) {
+  if (!sceneFbo) {
+    sceneFbo = gl.createFramebuffer();
+    sceneFboColor = gl.createRenderbuffer();
+    sceneFboDepth = gl.createRenderbuffer();
+    sceneFboW = 0; sceneFboH = 0; sceneFboOk = false;
+  }
+  if (sceneFboW === w && sceneFboH === h) return sceneFboOk;
+  sceneFboW = w; sceneFboH = h;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, sceneFboColor);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, sceneFboColor);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, sceneFboDepth);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT32F, w, h);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sceneFboDepth);
+  sceneFboOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+  return sceneFboOk;
+}
+
 // ---------- small mat4 / vec helpers (column-major) ----------
 function mat4Perspective(fovy, aspect, near, far, out) {
   const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
@@ -250,6 +279,9 @@ uniform vec2 uNormalScale;
 uniform vec2 uDetailScale;
 out vec4 outColor;
 vec3 sampleGlassRefl(vec3 R) {
+  // Cubemap faces are authored in UE3 space (+X,-X,+Y,-Y,+Z,-Z); convert the
+  // app-space reflection vector back via UE->app = (-x, z, -y).
+  R = vec3(-R.x, -R.z, R.y);
   vec3 a = abs(R);
   float ma; vec2 sc; float face;
   if (a.x >= a.y && a.x >= a.z) {
@@ -372,6 +404,35 @@ void main() {
     // UE3 baked highlight is normalized by the tone-mapped exposure; 0.42 matches the
     // reference Launchpad foreground sheen vs the dark Desk_01 matte response.
     lin += uSpecColor * rawAvg * dot(rawDir, transfer) * 0.42;
+  }
+  if (uReflMode > 0.5 && uOpacity < 0.999) {
+    // Authentic UE3 BLEND_Translucent glass material graph (traced
+    // Window_Level_02_Mat_02: glass-base/glass-sun.frag.glsl + json):
+    //  - reflectionCube sampled along the surface reflection vector and
+    //    multiplied by the authored reflectionScale in gamma space (emissive
+    //    reflectionMode; not linearized/re-encoded).
+    //  - fresnel = ((1 - N.L)/2)^2 * 0.2 with two light passes: ambient up
+    //    tint (PConstFloat[1] of base pass) and dominant sun radiance
+    //    (PConstFloat[1] of additive sun pass). The additive sun pass uses
+    //    SRC_ALPHA (0.25) / ONE, which is identical to adding its colour into
+    //    this single SRC_ALPHA/ONE_MINUS_SRC_ALPHA output before blending.
+    //  - height fog is applied to the glass colour itself, after reflection.
+    vec3 Nn = normalize(vNorm);
+    vec3 Vr = normalize(uCamPos - vWorldPos);
+    vec3 Rr = reflect(-Vr, Nn);
+    vec3 refl = sampleGlassRefl(Rr) * uReflScale * 2.0;
+    float fUp = (1.0 - clamp(Nn.y, -1.0, 1.0)) * 0.5;
+    float fSun = (1.0 - clamp(dot(Nn, normalize(uLightDir)), -1.0, 1.0)) * 0.5;
+    vec3 fres = (fUp * fUp) * 0.2 * vec3(0.08506919, 0.07248607, 0.1315874)
+              + (fSun * fSun) * 0.2 * vec3(3.5, 2.657548, 1.961747);
+    vec3 gcol = clamp(refl + fres, 0.0, 1.0);
+    if (uFogCount > 0.5) {
+      vec3 gwv = vWorldPos - uCamPos;
+      float gviewZ = dot(gwv, uCamFwd);
+      if (gviewZ > 4000.0) gcol = applyHeightFog(gcol, gwv, gviewZ);
+    }
+    outColor = vec4(gcol, uOpacity);
+    return;
   }
   if (uReflMode > 0.5) {
     vec3 Vr = normalize(uCamPos - vWorldPos);
@@ -537,6 +598,7 @@ layout(location=5) in vec2 aUv2;
 uniform mat4 uVP;
 uniform mat4 uModel;
 uniform vec3 uCamPos;
+uniform float uDepthSign;
 out vec3 vSkyDir;
 out vec3 vWorldPos;
 out vec3 vNormalWorld;
@@ -558,7 +620,7 @@ void main() {
   // Sky pass runs after opaque world with depth test LEQUAL at far depth, so it
   // shades only truly visible sky pixels (interior walls occlude it) and the
   // enclosing 409600-unit dome is never far-plane clipped.
-  gl_Position = vec4(clip.xy, clip.w * 0.999999, clip.w);
+  gl_Position = vec4(clip.xy, clip.w * 0.999999 * uDepthSign, clip.w);
 }`;
 const skyFS = `#version 300 es
 #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -754,6 +816,7 @@ const U = {
     sunColorAlpha: gl.getUniformLocation(skyProg, 'uSunColorAlpha'), sunDir: gl.getUniformLocation(skyProg, 'uSunDir'),
     sunRadiance: gl.getUniformLocation(skyProg, 'uSunRadiance'), starsEnabled: gl.getUniformLocation(skyProg, 'uStarsEnabled'),
     largeSun: gl.getUniformLocation(skyProg, 'uLargeSun'),
+    depthSign: gl.getUniformLocation(skyProg, 'uDepthSign'),
     outputGamma: gl.getUniformLocation(skyProg, 'uOutputGamma'),
     camFwd: gl.getUniformLocation(skyProg, 'uCamFwd'),
     fogScale: gl.getUniformLocation(skyProg, 'uFogScale'),
@@ -3530,6 +3593,8 @@ function resizeViewport() {
     canvas.width = cw;
     canvas.height = ch;
   }
+  ensureSceneFbo(cw, ch);
+  state.reversedDepth = sceneFboOk;
   state.aspect = cw / ch;
   state.vfov = 2 * Math.atan(Math.tan(state.hfov / 2) / state.aspect);
   return { width: cw, height: ch, aspect: state.aspect, vfovDeg: state.vfov * 180 / Math.PI };
@@ -3944,10 +4009,13 @@ function applyBasicDraw(d) {
 
 function renderFrame(dt) {
   const w = canvas.width, h = canvas.height;
+  const revDepth = ensureSceneFbo(w, h);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, revDepth ? sceneFbo : null);
   gl.viewport(0, 0, w, h);
   gl.enable(gl.DEPTH_TEST);
-  gl.depthFunc(gl.LEQUAL);
+  gl.depthFunc(revDepth ? gl.GEQUAL : gl.LEQUAL);
   gl.disable(gl.BLEND);
+  gl.clearDepth(revDepth ? 0.0 : 1.0);
   gl.clearColor(0.42, 0.58, 0.76, 1.0);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
@@ -3984,10 +4052,12 @@ function renderFrame(dt) {
   const camDistNow = Math.hypot(camTarget[0] - camEye[0], camTarget[1] - camEye[1], camTarget[2] - camEye[2]);
   const nearPlane = Math.max(4, Math.min(40, camDistNow * 0.09));
   const proj = mat4Perspective(state.vfov, w / h, nearPlane, 260000, _proj);
+  // Reversed-Z: negate clip-space z so near maps to depth 1.0 and far to 0.0.
+  if (revDepth) { proj[10] = -proj[10]; proj[14] = -proj[14]; }
   const lc = state.lastCamera || (state.lastCamera = { eye: [0, 0, 0], target: [0, 0, 0], near: 4, far: 260000 });
   lc.eye[0] = camEye[0]; lc.eye[1] = camEye[1]; lc.eye[2] = camEye[2];
   lc.target[0] = camTarget[0]; lc.target[1] = camTarget[1]; lc.target[2] = camTarget[2];
-  lc.near = nearPlane; lc.far = 260000;
+  lc.near = nearPlane; lc.far = 260000; lc.reversed = revDepth;
   const camUp = (state.viewOverride && state.viewOverride.up) || UP;
   const view = mat4LookAt(camEye, camTarget, camUp, _view);
   // Rotation-only view: all vertex shaders subtract uCamPos in camera-relative
@@ -4093,7 +4163,7 @@ function renderFrame(dt) {
 
   // Authentic sky domes first as background (no depth); opaque world draws over them.
   if (skyMesh && skyTex) {
-    gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(false);
+    gl.enable(gl.DEPTH_TEST); gl.depthFunc(revDepth ? gl.GEQUAL : gl.LEQUAL); gl.depthMask(false);
     // SM_SkySphere winding/normals face inward and the cooked sky materials are
     // single-sided (twoSided=false). Back-face cull so the smaller SpaceBG_Mat
     // sphere at high altitude disappears when the camera is outside it instead
@@ -4102,6 +4172,7 @@ function renderFrame(dt) {
     gl.useProgram(skyProg);
     gl.uniformMatrix4fv(U.sky.vp, false, viewProj);
     gl.uniform3fv(U.sky.camPos, camEye);
+    gl.uniform1f(U.sky.depthSign, revDepth ? -1.0 : 1.0);
     gl.uniform1f(U.sky.time, performance.now() / 1000);
     gl.uniform3fv(U.sky.sunDir, skyMesh.header.sunDir);
     gl.uniform3fv(U.sky.sunRadiance, skyMesh.header.sunRadiance);
@@ -4149,10 +4220,16 @@ function renderFrame(dt) {
     _bs.unit = 0; _bs.tex0 = null; _bs.refl = null;
   }
 
-  if (staticTransDraws.length) {
+  if (staticTransDraws.length && !state.glassHidden) {
+    // Authentic UE3 glass draw state (glass-base.json): GL_CULL_FACE true,
+    // GL_FRONT culled (single-sided pane, one layer instead of double-blending
+    // front+back). Mirroring UE->app flips winding, so with frontFace(CW)
+    // GL_FRONT corresponds to the UE-kept face; same winding state as opaque.
+    gl.enable(gl.CULL_FACE); gl.cullFace(gl.FRONT); gl.frontFace(gl.CW);
     gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
     for (let ti = 0, tn = staticTransDraws.length; ti < tn; ti++) applyBasicDraw(staticTransDraws[ti]);
     gl.disable(gl.BLEND); gl.depthMask(true); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.disable(gl.CULL_FACE);
   }
   for (let oi = 0, on = ledOverlayDraws.length; oi < on; oi++) {
     const o = ledOverlayDraws[oi];
@@ -4289,6 +4366,12 @@ function renderFrame(dt) {
   gl.bindVertexArray(litPadVAOs.litVAO);
   gl.drawElementsInstanced(gl.TRIANGLES, cube.subs[0].count, cube.subs[0].type, 0, padList.length);
   gl.bindVertexArray(null);
+  if (revDepth) {
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, sceneFbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
 }
 
 let lastTime = performance.now();
@@ -4490,6 +4573,7 @@ async function init() {
     target: state.lastCamera ? state.lastCamera.target : null,
     near: state.lastCamera ? state.lastCamera.near : null,
     far: state.lastCamera ? state.lastCamera.far : null,
+    reversedDepth: !!(state.lastCamera && state.lastCamera.reversed),
     clip: state.lastCameraClip ? { ...state.lastCameraClip, effectiveDist: state.lastCameraClip.dist } : null,
     eyeDist: state.lastCamera ? Math.hypot(
       state.lastCamera.eye[0] - state.lastCamera.target[0],
@@ -4506,10 +4590,19 @@ async function init() {
   window.__depthInfo = (z) => {
     const near = state.lastCamera && state.lastCamera.near ? state.lastCamera.near : 4;
     const far = state.lastCamera && state.lastCamera.far ? state.lastCamera.far : 260000;
-    const bits = 24;
-    const dz = (far - near) * z * z / (far * near * ((1 << bits) - 1));
-    const dzNear4 = (far - 4) * z * z / (far * 4 * ((1 << bits) - 1));
-    return { near, far, bits, z, cameraRelative: true, dz, dzNear4, improvement: dzNear4 / dz };
+    const bits = 24, q = (1 << bits) - 1;
+    const dzStandard = (far - near) * z * z / (far * near * q);
+    const dzNear4 = (far - 4) * z * z / (far * 4 * q);
+    // Reversed-Z in float32: depth r = n/(f-n)*(f/z - 1) maps near->1, far->0.
+    // World-space depth step = ulp(r) / |dr/dz| = ulp(r)*(f-n)*z^2/(f*n),
+    // with ulp(r)=2^(floor(log2(r))-23). At r<<1 the float exponent gives
+    // extra absolute precision, so dz grows ~z (vs z^2/n for fixed-point).
+    const reversed = !!(state.lastCamera && state.lastCamera.reversed);
+    const r = z < near ? 1 : (z > far ? 0 : (near / (far - near)) * (far / z - 1));
+    const ulp = r > 0 ? Math.pow(2, Math.floor(Math.log2(r)) - 23) : Math.pow(2, -149);
+    const dzRev = r > 0 ? ulp * (far - near) * z * z / (far * near) : 0;
+    const dz = reversed ? dzRev : dzStandard;
+    return { near, far, bits, z, cameraRelative: true, reversed, dz, dzStandard, dzRev, dzNear4, improvement: dzNear4 / dz, standardToReversed: dzStandard / Math.max(dzRev, 1e-300) };
   };
   window.__projectPoint = (x, y, z) => {
     if (!viewProj) return null;
@@ -4636,6 +4729,7 @@ async function init() {
       scheduled: a.scheduled || 0, buffers: a.buffers ? a.buffers.size : 0,
     };
   };
+  window.__setGlassVisible = (v) => { state.glassHidden = !v; };
   window.__glassInfo = () => {
     const trans = staticDraws.filter(d => d.translucent);
     const refl = staticDraws.filter(d => !d.translucent && d.reflTex);
@@ -4646,6 +4740,10 @@ async function init() {
       cubeTextures: !!(textures.cube && textures.cube.Level_02 && textures.cube.Metal_TexCube_02),
       meshes: [...new Set(scene.header.actors.filter(a => (a.mats || []).some(m => m.blend === 'BLEND_Translucent')).map(a => a.mesh))],
       opaqueReflectionDraws: refl.length,
+      singleSidedFrontCull: true,
+      gammaEmissiveReflection: true,
+      fresnelBaseSun: true,
+      glassHidden: !!state.glassHidden,
     };
   };
   window.__wallRunInfo = () => ({
