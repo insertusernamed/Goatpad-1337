@@ -967,7 +967,9 @@ const state = {
   goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, vx: 0, vz: 0, grounded: true, yaw: 0, onPad: null, clip: 'Idle', speed: 0, wallRun: false, wrNx: 0, wrNz: 0, wrTime: 0, wrAimX: 0, wrAimY: 0, wrLean: 0, wallTop: 0, readyToWallRun: true },
   wallContact: null, wallRunCooldown: 0, wallRunEvents: [], wallRunJumps: 0,
   groundSpeedForward: 500,
+  airRefine: { active: false, oldVx: 0, oldVz: 0, oldVy: 0, oldX: 0, oldZ: 0, oldAbsH: 0 },
   landRemain: 0,
+  fallState: 'none', fallAirElapsed: 0,
   airStart: null,
   lastLanding: null,
   jumpEvents: [],
@@ -988,6 +990,7 @@ const state = {
   ragdoll: false,
   ragdollCtl: null, ragdollCollision: null, ragdollProxies: null, ragdollAccum: 0,
   ragdollStandUps: 0, ragdollEvents: [], ragdollMountOff: 15,
+  wasRagdollStartedByPlayer: false, comboBreakTime: 0,
   ragdollLaunch: null, ragdollControl: { frames: 0, applied: 0, lastDv: [0, 0, 0], lastDir: [0, 0], yaw: 0 },
   goatDisplacement: 0,
   ragdollStart: null,
@@ -1954,6 +1957,7 @@ function updateRagdollGame(dt) {
         g.vx = -ho.velocity[0]; g.vz = -ho.velocity[1]; g.vy = ho.velocity[2];
         g.yaw = -ho.yaw - Math.PI / 2;
         g.grounded = true; state.landRemain = 0; state.airStart = null; g.clip = 'Idle';
+        state.fallState = 'none'; state.fallAirElapsed = 0;
         state.ragdollStandUps++;
         state.ragdollEvents.push({ t: +performance.now().toFixed(1), type: 'standup', yaw: +g.yaw.toFixed(3), x: +g.x.toFixed(1), z: +g.z.toFixed(1) });
         if (state.ragdollEvents.length > 32) state.ragdollEvents.shift();
@@ -1976,6 +1980,7 @@ function updateRagdollGame(dt) {
     state.ragdoll = false;
     g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
     g.grounded = true; state.landRemain = 0; state.airStart = null;
+    state.fallState = 'none'; state.fallAirElapsed = 0;
     const sup = querySupport(g.x, g.z, state.supportTop + Math.abs(g.y) + 300);
     if (sup !== null) { state.supportTop = sup; state.groundY = sup + state.groundSupportOff; }
     g.y = 0; g.vy = 0; g.vx = 0; g.vz = 0;
@@ -2033,6 +2038,7 @@ function startRagdollFromVelocity(velUE, reason, extra) {
   if (!ok) return false;
   state.ragdoll = true;
   state.ragdollAccum = 0;
+  if (reason === 'manual-facing-launch') state.wasRagdollStartedByPlayer = true;
   const rb0 = ctl.rootBody();
   if (rb0) state.ragdollMountOff = (state.groundY + g.y + 48.5) - rb0.position.y;
   g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
@@ -2044,6 +2050,23 @@ function startRagdollFromVelocity(velUE, reason, extra) {
   return true;
 }
 
+// GGGoat.StandUp first line clears mWasRagdollStartedByPlayer before its gates.
+// Jump and ToggleRagdoll call GGGoat.StandUp directly (consume/request gates).
+function ggGoatStandUp(consume) {
+  state.wasRagdollStartedByPlayer = false;
+  const ctl = state.ragdollCtl;
+  if (!ctl) return false;
+  return consume ? ctl.requestStandUpAttempt() : ctl.requestStandUp();
+}
+// GGPlayerInputGame exec StandUp (bound to W/A/S/D via GBA_Forward/Back/Left/Right):
+// refuses player-initiated ragdolls (mWasRagdollStartedByPlayer) and a 1.0 s combo
+// break, then calls GGGoat.StandUp() (whose gate still enforces min 1.0 s / speed).
+function baseStandUpExec() {
+  if (!state.ragdollCtl) return false;
+  if (state.wasRagdollStartedByPlayer) return false;
+  if ((state.pawnTime - state.comboBreakTime) <= 1.0) return false;
+  return ggGoatStandUp(false);
+}
 function toggleRagdoll() {
   const g = state.goat;
   const ctl = state.ragdollCtl;
@@ -2075,8 +2098,8 @@ function toggleRagdoll() {
       state.inputEvents.push({ type: 'ragdoll', t: performance.now() });
     }
   } else {
-    // GGPlayerInputGame.ToggleRagdoll while ragdolled = one gated StandUp attempt
-    const stood = ctl.requestStandUp();
+    // GGPlayerInputGame.ToggleRagdoll while ragdolled = GGGoat.StandUp() (gated)
+    const stood = ggGoatStandUp(false);
     state.inputEvents.push({ type: 'ragdoll-standup-attempt', ok: !!stood, t: performance.now() });
   }
 }
@@ -2085,13 +2108,19 @@ window.addEventListener('keydown', (e) => {
   if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
   if (e.code === 'Space' && !e.repeat) {
     if (state.ragdollCtl && state.ragdollCtl.active) {
-      // GGPlayerInputGame.Jump while ragdolled on land = one StandUp attempt
-      state.ragdollCtl.requestStandUpAttempt();
+      // GGPlayerInputGame.Jump: while ragdolled on land -> GGGoat.StandUp() (consuming gate)
+      ggGoatStandUp(true);
       state.inputEvents.push({ type: 'ragdoll-jump-attempt', active: state.ragdollCtl.active, t: performance.now() });
     } else {
       recordPerfectLandingAttempt(state.goat);
       if ((state.goat.grounded && state.goat.y <= 0.01) || state.goat.wallRun) state.jumpQueued = true;
     }
+  }
+  if (!e.repeat && (e.code === 'KeyW' || e.code === 'KeyA' || e.code === 'KeyS' || e.code === 'KeyD') &&
+      state.ragdollCtl && state.ragdollCtl.active) {
+    // W/A/S/D bindings include exec StandUp (GBA_Forward/Back/Left/Right).
+    const stood = baseStandUpExec();
+    state.inputEvents.push({ type: 'ragdoll-wasd-standup', key: e.code, ok: !!stood, active: state.ragdollCtl.active, t: performance.now() });
   }
   state.keyDown.add(e.code);
   state.inputEvents.push({ type: 'keydown', code: e.code, t: performance.now() });
@@ -2101,9 +2130,12 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     triggerPadByIndex(state.triggerPads[ti], 'key');
   }
-  if (e.code === 'KeyR' && !e.repeat) {
+  // DefaultInput.ini: Q = GBA_ToggleRagdoll, R = GBA_Special (Kismet special-key event).
+  if (e.code === 'KeyQ' && !e.repeat) {
     e.preventDefault();
     toggleRagdoll();
+  } else if (e.code === 'KeyR' && !e.repeat) {
+    state.inputEvents.push({ type: 'special-key', t: performance.now() });
   }
 });
 window.addEventListener('keyup', (e) => { state.keyDown.delete(e.code); });
@@ -2764,6 +2796,11 @@ function updatePhysics(dt) {
 // 2*650/1500=0.8667 s. PhysX rigid bodies (ragdoll/props) use RBGravityZ once
 // per step (-750) and are NOT doubled.
 const JUMP_Z = 650, GRAVITY_Z = 750, PAWN_GRAVITY_Z = 2 * GRAVITY_Z, TERMINAL_VELOCITY = 4000;
+// Live native Level_MMO_Launchpad pawn (getall GGGoatMMO): MaxMultiJump=0,
+// MultiJumpRemaining=0, MultiJumpBoost=100, mDoubleJumpThreshold=500. The
+// GGGoat.DoDoubleJump mechanic exists in script but is disabled on this pawn
+// (CanDoubleJump requires MultiJumpRemaining>0), so Space is single-jump only.
+const MAX_MULTI_JUMP = 0, MULTI_JUMP_BOOST = 100, DOUBLE_JUMP_THRESHOLD = 500;
 const WALK_SPEED = 500, SPRINT_SPEED = 1200, GROUND_ACCEL = 1175, REVERSE_ACCEL = 425;
 const AIR_CONTROL = 0.4, AIR_ACCEL = GROUND_ACCEL * AIR_CONTROL, AIR_SPEED = 2000;
 const GROUND_FRICTION = 8, SLOW_VELOCITY = 10;
@@ -2861,8 +2898,12 @@ function brakeGroundVelocity(vx, vz, dt) {
 // PreLandTime 0.1 s with the published *1.5 look-ahead; ChildBlendTimes
 // [Up/Jump 0.1, Down/JumpIdle 1.0, PreLand 0.1, Land 0.1]; Land clip 0.3333 s.
 const PRELAND_TIME = 0.10000000149011612, PRELAND_LOOKAHEAD = 1.5;
-const FALL_BLEND = { Jump: 0.1, JumpIdle: 1.0, PreLand: 0.1, Land: 0.1 };
+const FALL_BLEND = { Jump: 0.1, JumpIdle: 1.0, PreLand: 0.1, Land: 0.1, Falling: 0.2 };
 const LAND_HOLD = 0.3333333432674408;
+// GGGoat long-descent override (mined from goatpad/repo/3d/goat-fall.js):
+// after 1.5 s airborne while descending, the looping authored `Falling` clip
+// replaces JumpIdle with a 0.2 s crossfade until landing is imminent.
+const FREE_FALL_SECONDS = 1.5, FREE_FALL_CLIP = 'Falling';
 function setGoatClip(g, clip, now) {
   if (g.clip !== clip) {
     state.fallTransitions.push({ t: +now.toFixed(1), from: g.clip, to: clip, y: +g.y.toFixed(1), vy: +g.vy.toFixed(1), grounded: !!g.grounded });
@@ -2873,6 +2914,7 @@ function setGoatClip(g, clip, now) {
 function updateGame(dt) {
   const g = state.goat;
   state.pawnTime += dt;
+  state.airRefine.active = false;
   if (state.wallRunCooldown > 0) state.wallRunCooldown = Math.max(0, state.wallRunCooldown - dt);
   let mx = 0, mz = 0;
   let moving = false;
@@ -2968,13 +3010,28 @@ function updateGame(dt) {
         g.vx *= maxSpeed / speed;
         g.vz *= maxSpeed / speed;
       }
-    } else if (mag > 0) {
-      // APawn::physFalling TickAirControl: AirControl 0.4 * AccelRate 1175 = 470,
-      // horizontal speed clamped to AirSpeed 2000.
-      g.vx += dx * AIR_ACCEL * mag * dt;
-      g.vz += dz * AIR_ACCEL * mag * dt;
-      const hs = Math.hypot(g.vx, g.vz);
-      if (hs > AIR_SPEED) { g.vx *= AIR_SPEED / hs; g.vz *= AIR_SPEED / hs; }
+    } else {
+      // APawn::physFalling (UnPhysic.cpp:2155,2166,2266,2269): the sub-step
+      // first integrates one gravity/air-control increment into the *move*
+      // velocity, moves by that velocity, then rebuilds stored velocity as
+      // 2*achievedAverage - oldVelocity. On clean flight the stored value is
+      // old + 2*(AirControl*AccelRate)*dt, so both gravity (1500) and air
+      // steering (2*470 = 940 u/s^2) run at the refined doubled rate while the
+      // position uses the single-step move velocity. TickAirControl acceleration
+      // is 0.4 * 1175 = 470; resulting horizontal speed is capped at AirSpeed
+      // 2000. The refinement itself is applied after move/collision below.
+      const rf = state.airRefine;
+      const oldVx = g.vx, oldVz = g.vz;
+      let mvx = oldVx, mvz = oldVz;
+      if (mag > 0) {
+        mvx += dx * AIR_ACCEL * mag * dt;
+        mvz += dz * AIR_ACCEL * mag * dt;
+      }
+      const hs = Math.hypot(mvx, mvz);
+      if (hs > AIR_SPEED) { mvx *= AIR_SPEED / hs; mvz *= AIR_SPEED / hs; }
+      rf.active = true; rf.oldVx = oldVx; rf.oldVz = oldVz; rf.oldVy = g.vy;
+      rf.oldX = g.x; rf.oldZ = g.z; rf.oldAbsH = state.supportTop + g.y;
+      g.vx = mvx; g.vz = mvz;
     }
     g.x += g.vx * dt;
     g.z += g.vz * dt;
@@ -3163,26 +3220,84 @@ function updateGame(dt) {
       }
     }
   }
+  // APawn::physFalling velocity refinement for the whole vector: after the
+  // sub-step move/slide, achieved average = delta/dt; when falling or when the
+  // prior vertical velocity was upward/non-negative, stored velocity is
+  // 2*average - prior (UnPhysic.cpp:2266-2269). Vertical stored velocity is
+  // already the refined integral from the trapezoidal step above; horizontal
+  // stored velocity is rebuilt here so clean flight steers at 2*AIR_ACCEL and
+  // contact sub-steps keep the achieved slide average, matching the source.
+  const rfEnd = state.airRefine;
+  if (rfEnd.active && !state.ragdoll && !g.wallRun) {
+    rfEnd.active = false;
+    const achievedVx = (g.x - rfEnd.oldX) / dt;
+    const achievedVz = (g.z - rfEnd.oldZ) / dt;
+    const achievedVy = (state.supportTop + g.y - rfEnd.oldAbsH) / dt;
+    if (achievedVy < rfEnd.oldVy || rfEnd.oldVy >= 0) {
+      g.vx = 2 * achievedVx - rfEnd.oldVx;
+      g.vz = 2 * achievedVz - rfEnd.oldVz;
+    } else {
+      g.vx = achievedVx;
+      g.vz = achievedVz;
+    }
+  }
   if (!state.ragdoll) {
     const nowMs = performance.now();
     const hSpeed = Math.hypot(g.vx || 0, g.vz || 0);
     let clip;
+    const airborne = !g.grounded || g.y > 0.001;
     if (g.wallRun) {
       // Goat_AnimTree PHYS_WallRun -> AnimNodeAimOffset WallRunLeanNode -> Sprint.
       clip = 'Sprint';
-    } else if (!g.grounded || g.y > 0.001) {
-      // UDKAnimBlendByFall (Goat_AnimTree): rising -> Up/Jump; descending ->
-      // Down/JumpIdle; descending with floor inside PreLandTime*1.5 look-ahead
-      // -> PreLand. Positive vertical velocity re-enters Jump (pad bounce rule).
-      if (g.vy > 0) clip = 'Jump';
-      else if (g.y + g.vy * PRELAND_TIME * PRELAND_LOOKAHEAD <= 0) clip = 'PreLand';
-      else clip = 'JumpIdle';
-    } else if (state.landRemain > 0) {
-      state.landRemain = Math.max(0, state.landRemain - dt);
-      clip = 'Land';
+      state.fallState = 'none';
+      state.fallAirElapsed = 0;
+    } else if (airborne) {
+      // Goat_AnimTree UDKAnimBlendByFall state machine (authored in
+      // goatpad/repo/3d/goat-fall.js): rising -> Jump; falling -> JumpIdle;
+      // descending with floor inside PreLandTime*1.5 look-ahead -> PreLand;
+      // descending beyond 1.5 s airborne -> looping Falling override (0.2 s
+      // fade); positive vertical velocity re-enters Jump (pad bounce rule).
+      state.landRemain = 0;
+      const wasLaunched = g.vy > 0 && state.fallState !== 'rising';
+      state.fallAirElapsed = wasLaunched ? 0 : state.fallAirElapsed + dt;
+      const prev = state.fallState;
+      if (prev === 'none' || prev === 'land') {
+        state.fallState = g.vy < 0 ? 'falling' : 'rising';
+      } else if (prev === 'rising') {
+        if (g.vy <= 0) state.fallState = 'falling';
+      } else if (g.vy > 0) {
+        state.fallState = 'rising';
+      } else if (prev !== 'preLand' && (prev === 'falling' || prev === 'freeFall') &&
+                 g.y + g.vy * PRELAND_TIME * PRELAND_LOOKAHEAD <= 0) {
+        state.fallState = 'preLand';
+      } else if (prev === 'falling' && state.fallAirElapsed >= FREE_FALL_SECONDS) {
+        state.fallState = 'freeFall';
+      }
+      clip = state.fallState === 'rising' ? 'Jump'
+        : state.fallState === 'freeFall' ? FREE_FALL_CLIP
+        : state.fallState === 'preLand' ? 'PreLand' : 'JumpIdle';
     } else {
-      // Authored goat locomotion state (goat.js): Idle <=10, Run below 554, Sprint >=554.
-      clip = hSpeed > 10 ? (hSpeed >= 554 ? 'Sprint' : 'Run') : 'Idle';
+      state.fallAirElapsed = 0;
+      const prev = state.fallState;
+      if (prev === 'rising' || prev === 'falling' || prev === 'freeFall' || prev === 'preLand') {
+        // First grounded tick after a fall plays the one-shot Land clip for
+        // its authored length (0.3333 s), then the locomotion branch resumes.
+        state.fallState = 'land';
+        state.landRemain = LAND_HOLD;
+        clip = 'Land';
+      } else if (state.fallState === 'land' || state.landRemain > 0) {
+        state.landRemain = Math.max(0, state.landRemain - dt);
+        if (state.landRemain > 0) {
+          clip = 'Land';
+        } else {
+          state.fallState = 'none';
+          clip = hSpeed > 10 ? (hSpeed >= 554 ? 'Sprint' : 'Run') : 'Idle';
+        }
+      } else {
+        state.fallState = 'none';
+        // Authored goat locomotion state (goat.js): Idle <=10, Run below 554, Sprint >=554.
+        clip = hSpeed > 10 ? (hSpeed >= 554 ? 'Sprint' : 'Run') : 'Idle';
+      }
     }
     setGoatClip(g, clip, nowMs);
     g.speed = g.wallRun ? Math.max(WALLRUN.runSpeed, hSpeed) : (moveSpeed > hSpeed ? moveSpeed : hSpeed);
@@ -3542,6 +3657,7 @@ function buildGoatRig(data) {
     get sprintBlend() { return lastSprintBlend; },
     get runTime() { return runTime; },
     get sprintTime() { return sprintTime; },
+    get fade() { return fade; },
     update(dt, clipName, blendTime, sprintBlend) {
       if (!clipName || !clips[clipName]) return;
       const fam = clipName === 'Run' || clipName === 'Sprint';
@@ -3557,7 +3673,7 @@ function buildGoatRig(data) {
         else if (w >= 0.9999) evaluate('Sprint', sprintTime);
         else evaluateBlend('Run', runTime, 'Sprint', sprintTime, w);
       } else {
-        if (wasFam) { runTime = 0; sprintTime = 0; }
+        if (wasFam) { runTime = 0; sprintTime = 0; lastSprintBlend = 0; }
         if (clipName !== activeClip) {
           prevSkinned.set(skinned);
           activeClip = clipName;
@@ -4643,6 +4759,7 @@ async function init() {
   window.__teleportGoat = (x, z, maxTop = 1e6) => {
     const g = state.goat;
     g.x = x; g.z = z; g.y = 0; g.vx = 0; g.vz = 0; g.vy = 0; g.grounded = false; g.clip = 'Idle'; g.speed = 0;
+    state.fallState = 'none'; state.fallAirElapsed = 0; state.landRemain = 0;
     g.wallRun = false; g.wrTime = 0; g.readyToWallRun = true; state.wallRunCooldown = 0; state.wallContact = null;
     if (state.ragdollCtl) state.ragdollCtl.abort();
     state.ragdoll = false; state.ragdollAccum = 0;
@@ -4672,12 +4789,14 @@ async function init() {
     state.goat.x = state.spawnX; state.goat.z = state.spawnZ; state.goat.y = 0; state.goat.vx = 0; state.goat.vz = 0; state.goat.vy = 0;
     state.supportTop = querySupport(state.goat.x, state.goat.z, 200) ?? state.supportTop;
     state.groundY = state.supportTop + state.groundSupportOff; state.goat.grounded = true; state.landRemain = 0; state.airStart = null; state.jumpQueued = false;
+    state.fallState = 'none'; state.fallAirElapsed = 0;
     if (state.ragdollCtl) state.ragdollCtl.abort();
     state.ragdoll = false; state.ragdollStart = null; state.ragdollAccum = 0;
     state.goat.wallRun = false; state.goat.wrTime = 0; state.goat.readyToWallRun = true; state.wallRunCooldown = 0; state.wallContact = null;
     state.goat.roll = 0; state.goat.pitch = 0; state.goat.spinX = 0; state.goat.spinZ = 0;
     state.triedPerfectLanding = false; state.triedJumpTime = -100;
     state.lastLanding = null;
+    state.wasRagdollStartedByPlayer = false; state.comboBreakTime = 0;
     state.camYaw = (scene.header.camera.yawDeg ?? -118.24) * Math.PI / 180;
     state.camPitch = -15.875 * Math.PI / 180;
     state.camDist = 495;
@@ -4685,6 +4804,7 @@ async function init() {
     state.goat.yaw = state.camYaw;
     state.goat.clip = 'Idle'; state.goat.speed = 0;
     state.groundSpeedForward = WALK_SPEED;
+    state.airRefine.active = false;
     state.active.clear();
     const sp = padGridKey.get('2,6');
     if (sp) state.active.add(sp.index);
@@ -4831,6 +4951,9 @@ async function init() {
       contacts: d.contacts, counters: d.counters, standUps: state.ragdollStandUps,
       root: root ? { position: [root.position.x, root.position.y, root.position.z], velocity: [root.velocity.x, root.velocity.y, root.velocity.z], speed: root.velocity.length() } : null,
       rules: { minRagdollTimeSeconds: ctl.rules.minRagdollTimeSeconds, standUpThresholdVelocity: ctl.rules.standUpThresholdVelocity, ragdollLandSpeed: ctl.rules.ragdollLandSpeed, gravity: 750, friction: 3.5 },
+      wasRagdollStartedByPlayer: state.wasRagdollStartedByPlayer,
+      comboBreakTime: state.comboBreakTime,
+      bindings: { toggleRagdoll: 'Q', special: 'R', jumpStandUp: 'Space', wasdStandUpExec: 'W/A/S/D -> StandUp when !mWasRagdollStartedByPlayer && comboBreak > 1.0s' },
       events: state.ragdollEvents.slice(-12),
       manualLaunch: state.ragdollLaunch,
       airControl: state.ragdollControl ? { frames: state.ragdollControl.frames, applied: state.ragdollControl.applied, lastDv: state.ragdollControl.lastDv, lastDir: state.ragdollControl.lastDir, accel: RAGDOLL_AIR_CONTROL_ACCEL, yaw: state.ragdollControl.yaw } : null,
@@ -4856,20 +4979,43 @@ async function init() {
     jumpEvents: state.jumpEvents.slice(-8),
     physics: {
       jumpZ: JUMP_Z, worldGravityZ: GRAVITY_Z, effectiveGravity: PAWN_GRAVITY_Z,
-      airControl: AIR_CONTROL, airSpeed: AIR_SPEED, terminalVelocity: TERMINAL_VELOCITY,
+      airControl: AIR_CONTROL, airAccel: AIR_ACCEL, realizedAirAccel: AIR_ACCEL * 2,
+      airSpeed: AIR_SPEED, terminalVelocity: TERMINAL_VELOCITY,
+      velocityRefinement: '2*avg-old (whole vector)',
+      maxMultiJump: MAX_MULTI_JUMP, multiJumpBoost: MULTI_JUMP_BOOST,
+      doubleJumpThreshold: DOUBLE_JUMP_THRESHOLD,
       turnInterpSpeed: PAWN_TURN_INTERP_SPEED, decelerateInterpSpeed: GROUND_DECEL_INTERP_SPEED,
       groundSpeedForward: state.groundSpeedForward,
+      walkSpeed: WALK_SPEED, sprintSpeed: SPRINT_SPEED, groundAccel: GROUND_ACCEL,
+      groundFriction: GROUND_FRICTION, slowVelocity: SLOW_VELOCITY,
+      // Live/cooked GGGoat fields kept for audit: the camera-relative
+      // movement contract turns the goat to face its actual movement direction,
+      // so every held direction is forward-family locomotion (no pawn-relative
+      // reverse/strafe caps are reachable).
+      reverseAccelRate: REVERSE_ACCEL, reverseSpeed: 200, strafeSpeed: 250,
+      mass: 45, maxStepHeight: 20,
     },
     transitions: state.fallTransitions.slice(-24),
     skinned: goatRig ? Array.from(goatRig.skinned) : [],
   });
   window.__gaitInfo = () => ({
     clip: goatRig ? goatRig.clip : null,
+    stateClip: state.goat.clip,
+    clipTime: goatRig ? +goatRig.time.toFixed(4) : 0,
+    clipDuration: goatRig && goatRig.clips[goatRig.clip] ? +goatRig.clips[goatRig.clip].duration.toFixed(6) : null,
+    fade: goatRig ? +goatRig.fade.toFixed(4) : 0,
     sprintBlend: goatRig ? +goatRig.sprintBlend.toFixed(4) : 0,
     runTime: goatRig ? +goatRig.runTime.toFixed(4) : 0,
     sprintTime: goatRig ? +goatRig.sprintTime.toFixed(4) : 0,
     speed: +state.goat.speed.toFixed(1),
-    blendMin: 500, blendMax: 554,
+    hSpeed: +Math.hypot(state.goat.vx || 0, state.goat.vz || 0).toFixed(1),
+    y: +state.goat.y.toFixed(2), vy: +state.goat.vy.toFixed(2), grounded: !!state.goat.grounded,
+    yaw: +state.goat.yaw.toFixed(4),
+    fallState: state.fallState,
+    airElapsed: +state.fallAirElapsed.toFixed(4),
+    landRemain: +state.landRemain.toFixed(4),
+    blendMin: 500, blendMax: 554, idleMax: 10, freeFallSeconds: FREE_FALL_SECONDS,
+    turnInterpSpeed: PAWN_TURN_INTERP_SPEED,
   });
 
   window.__debugGL = () => ({ bonesLoc0: gl.getUniformLocation(dancerProg,'uBones[0]'), bonesLocBase: gl.getUniformLocation(dancerProg,'uBones'), bonesLoc42: gl.getUniformLocation(dancerProg,'uBones[42]'), storedNull: U.dancer.bones===null, err: gl.getError(), dancerTex: !!(dancer && dancer.tex), vao: !!(dancer && dancer.vao), count: dancer && dancer.count });
