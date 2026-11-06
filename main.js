@@ -743,12 +743,14 @@ void main() {
   outColor = vec4(color, 1.0);
 }`;
 
+const _shaderT0 = performance.now();
 const basicProg = makeProgram(basicVS, basicFS, 'basic');
 const skyProg = makeProgram(skyVS, skyFS, 'sky');
 const padProg = makeProgram(padVS, padFS, 'pad');
 const _dqp = new URLSearchParams(location.search).get('dq') || '';
 const dancerProg = makeProgram(_dqp.includes('noskin') ? dancerVS.replace('vec4 lp = S * vec4(aPos, 1.0);', 'vec4 lp = vec4(aPos, 1.0);') : dancerVS, dancerFS, 'dancer');
 const goatProg = makeProgram(goatVS, goatFS, 'goat');
+const _shaderCompileMs = performance.now() - _shaderT0;
 const U = {
   basic: {
     vp: gl.getUniformLocation(basicProg, 'uVP'), model: gl.getUniformLocation(basicProg, 'uModel'),
@@ -1155,6 +1157,22 @@ function updateLitInstances() {
 }
 
 // ---------- static geometry ----------
+function growF32(a, need) {
+  if (a.length >= need) return a;
+  let n = a.length || 64;
+  while (n < need) n *= 2;
+  const b = new Float32Array(n);
+  b.set(a);
+  return b;
+}
+function growU32(a, need) {
+  if (a.length >= need) return a;
+  let n = a.length || 64;
+  while (n < need) n *= 2;
+  const b = new Uint32Array(n);
+  b.set(a);
+  return b;
+}
 // Merge all placed world actors into per-material buckets (pos/nrm/uv transformed
 // into world space) so the HD 530 draws the whole room in ~43 calls instead of 249.
 function buildStaticDraws(scene) {
@@ -1249,50 +1267,61 @@ function buildStaticDraws(scene) {
       const sunRel = vlmData ? (a.sunRel !== undefined ? a.sunRel : 1) : (subLm && subLm.sun !== undefined ? subLm.sun : (a.sunRel !== undefined ? a.sunRel : 1));
       const key = (item.owner >= 0 ? 'lod' + item.owner + '_' + level + '|' : '') + (vlmData ? 'vlm|' : '') + (useSh ? 'sh|' : '') + 'sr' + sunRel + '|' + (translucent ? 'tr' + actorIdx + '|' : '') + (ledOverlayCol >= 0 ? 'ledov' + ledOverlayCol + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + opacity + '|' + (reflName || '') + '|' + specColor.join(',') + '|' + specPow + '|' + emissive.join(',') + '|' + (m.ntex || '') + '|' + (m.dtex || '') + '|' + normalScale.join(',') + '|' + detailScale.join(',') + '|' + authSun + '|' + envKey;
       let b = buckets.get(key);
-      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, translucent, opacity, reflTex: reflName && textures.cube ? (textures.cube[reflName] || null) : null, reflName, reflScale, shade, specColor, specPow, emissive, normalTex, detailTex, normalScale, detailScale, authSun, env, ledOverlayCol, lodOwner: item.owner, lodLevel: level, vlm: !!vlmData, hasShadow: useSh, sunRel, pos: [], nrm: [], uv: [], lmu: [], ls0: [], ls1: [], tan: [], cell: [], shu: [], shcell: [], idx: [], vbase: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
+      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, translucent, opacity, reflTex: reflName && textures.cube ? (textures.cube[reflName] || null) : null, reflName, reflScale, shade, specColor, specPow, emissive, normalTex, detailTex, normalScale, detailScale, authSun, env, ledOverlayCol, lodOwner: item.owner, lodLevel: level, vlm: !!vlmData, hasShadow: useSh, sunRel, pos: new Float32Array(0), nrm: new Float32Array(0), uv: new Float32Array(0), lmu: new Float32Array(0), ls0: new Float32Array(0), ls1: new Float32Array(0), tan: new Float32Array(0), cell: new Float32Array(0), shu: new Float32Array(0), shcell: new Float32Array(0), idx: new Uint32Array(0), vc: 0, ic: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
       const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData, lmuv = mesh.lmUvData || uv, tans = mesh.tanData;
       const nScale = nrm instanceof Int8Array ? 1 / 127 : 1;
       const tScale = tans instanceof Int8Array ? 1 / 127 : 1;
       const vc = mesh.vcount;
-      const base = b.vbase;
+      const base = b.vc;
+      const newV = base + vc, newI = b.ic + sm.count;
+      b.pos = growF32(b.pos, newV * 3); b.nrm = growF32(b.nrm, newV * 3); b.uv = growF32(b.uv, newV * 2);
+      b.lmu = growF32(b.lmu, newV * 2); b.ls0 = growF32(b.ls0, newV * 3); b.ls1 = growF32(b.ls1, newV * 3);
+      b.tan = growF32(b.tan, newV * 4); b.cell = growF32(b.cell, newV * 4);
+      b.shu = growF32(b.shu, newV * 2); b.shcell = growF32(b.shcell, newV * 4);
+      b.idx = growU32(b.idx, newI);
       const AW = atlas ? atlas.w : 1, AH = atlas ? atlas.h : 1;
       const csx = subLm ? subLm.cs[0] : 1, csy = subLm ? subLm.cs[1] : 1;
       const cbx = subLm ? subLm.cb[0] : 0, cby = subLm ? subLm.cb[1] : 0;
       const s0 = subLm ? subLm.s0 : [0,0,0], s1 = subLm ? subLm.s1 : [0,0,0];
       for (let i = 0; i < vc; i++) {
+        const vi = base + i, v3 = vi * 3, v2 = vi * 2, v4 = vi * 4;
         const x = pos[i*3], y = pos[i*3+1], z = pos[i*3+2];
         const wx = M[0]*x + M[4]*y + M[8]*z + M[12];
         const wy = M[1]*x + M[5]*y + M[9]*z + M[13];
         const wz = M[2]*x + M[6]*y + M[10]*z + M[14];
-        b.pos.push(wx, wy, wz);
+        b.pos[v3] = wx; b.pos[v3+1] = wy; b.pos[v3+2] = wz;
         if (b.translucent) { b.cx += wx; b.cy += wy; b.cz += wz; }
         const nx = nrm[i*3] * nScale, ny = nrm[i*3+1] * nScale, nz = nrm[i*3+2] * nScale;
-        b.nrm.push(M[0]*nx + M[4]*ny + M[8]*nz,
-                   M[1]*nx + M[5]*ny + M[9]*nz,
-                   M[2]*nx + M[6]*ny + M[10]*nz);
-        b.uv.push(uv[i*2], uv[i*2+1]);
+        b.nrm[v3] = M[0]*nx + M[4]*ny + M[8]*nz;
+        b.nrm[v3+1] = M[1]*nx + M[5]*ny + M[9]*nz;
+        b.nrm[v3+2] = M[2]*nx + M[6]*ny + M[10]*nz;
+        b.uv[v2] = uv[i*2]; b.uv[v2+1] = uv[i*2+1];
         const tx = tans[i*4] * tScale, ty = tans[i*4+1] * tScale, tz = tans[i*4+2] * tScale, tw = tans[i*4+3] * tScale * mDetSign;
-        b.tan.push(M[0]*tx + M[4]*ty + M[8]*tz,
-                   M[1]*tx + M[5]*ty + M[9]*tz,
-                   M[2]*tx + M[6]*ty + M[10]*tz, tw);
+        b.tan[v4] = M[0]*tx + M[4]*ty + M[8]*tz;
+        b.tan[v4+1] = M[1]*tx + M[5]*ty + M[9]*tz;
+        b.tan[v4+2] = M[2]*tx + M[6]*ty + M[10]*tz;
+        b.tan[v4+3] = tw;
         if (vlmData) {
-          b.lmu.push(0, 0);
-          b.ls0.push(vlmData.A[i*3] / 255, vlmData.A[i*3+1] / 255, vlmData.A[i*3+2] / 255);
-          b.ls1.push(vlmData.B[i*3] / 255, vlmData.B[i*3+1] / 255, vlmData.B[i*3+2] / 255);
-          b.cell.push(vlmData.S[i] / 255, 0, 0, 0);
+          b.lmu[v2] = 0; b.lmu[v2+1] = 0;
+          b.ls0[v3] = vlmData.A[i*3] / 255; b.ls0[v3+1] = vlmData.A[i*3+1] / 255; b.ls0[v3+2] = vlmData.A[i*3+2] / 255;
+          b.ls1[v3] = vlmData.B[i*3] / 255; b.ls1[v3+1] = vlmData.B[i*3+1] / 255; b.ls1[v3+2] = vlmData.B[i*3+2] / 255;
+          b.cell[v4] = vlmData.S[i] / 255; b.cell[v4+1] = 0; b.cell[v4+2] = 0; b.cell[v4+3] = 0;
         } else if (useLm) {
           const au = lmuv[i*2], av = lmuv[i*2+1];
           let lx = au * csx + cbx;
           let ly = csy * (1.0 - av) + cby;
           lx = lx < 0 ? 0 : (lx > 1 ? 1 : lx);
           ly = ly < 0 ? 0 : (ly > 1 ? 1 : ly);
-          b.lmu.push((cell[0] + lx * cell[2]) / AW, (cell[1] + ly * cell[3]) / AH);
-          b.ls0.push(s0[0], s0[1], s0[2]);
-          b.ls1.push(s1[0], s1[1], s1[2]);
-          b.cell.push(cell[0] / AW, cell[1] / AH, (cell[0] + cell[2]) / AW, (cell[1] + cell[3]) / AH);
+          b.lmu[v2] = (cell[0] + lx * cell[2]) / AW; b.lmu[v2+1] = (cell[1] + ly * cell[3]) / AH;
+          b.ls0[v3] = s0[0]; b.ls0[v3+1] = s0[1]; b.ls0[v3+2] = s0[2];
+          b.ls1[v3] = s1[0]; b.ls1[v3+1] = s1[1]; b.ls1[v3+2] = s1[2];
+          b.cell[v4] = cell[0] / AW; b.cell[v4+1] = cell[1] / AH;
+          b.cell[v4+2] = (cell[0] + cell[2]) / AW; b.cell[v4+3] = (cell[1] + cell[3]) / AH;
         } else {
-          b.lmu.push(0, 0); b.ls0.push(0, 0, 0); b.ls1.push(0, 0, 0);
-          b.cell.push(0, 0, 0, 0);
+          b.lmu[v2] = 0; b.lmu[v2+1] = 0;
+          b.ls0[v3] = 0; b.ls0[v3+1] = 0; b.ls0[v3+2] = 0;
+          b.ls1[v3] = 0; b.ls1[v3+1] = 0; b.ls1[v3+2] = 0;
+          b.cell[v4] = 0; b.cell[v4+1] = 0; b.cell[v4+2] = 0; b.cell[v4+3] = 0;
         }
         if (useSh) {
           const au = lmuv[i*2], av = lmuv[i*2+1];
@@ -1302,15 +1331,16 @@ function buildStaticDraws(scene) {
           let sy = scsy * (1.0 - av) + scby;
           sx = sx < 0 ? 0 : (sx > 1 ? 1 : sx);
           sy = sy < 0 ? 0 : (sy > 1 ? 1 : sy);
-          b.shu.push((shCell[0] + sx * shCell[2]) / SW, (shCell[1] + sy * shCell[3]) / SH);
-          b.shcell.push(shCell[0] / SW, shCell[1] / SH, (shCell[0] + shCell[2]) / SW, (shCell[1] + shCell[3]) / SH);
+          b.shu[v2] = (shCell[0] + sx * shCell[2]) / SW; b.shu[v2+1] = (shCell[1] + sy * shCell[3]) / SH;
+          b.shcell[v4] = shCell[0] / SW; b.shcell[v4+1] = shCell[1] / SH;
+          b.shcell[v4+2] = (shCell[0] + shCell[2]) / SW; b.shcell[v4+3] = (shCell[1] + shCell[3]) / SH;
         } else {
-          b.shu.push(0, 0);
-          b.shcell.push(0, 0, 0, 0);
+          b.shu[v2] = 0; b.shu[v2+1] = 0;
+          b.shcell[v4] = 0; b.shcell[v4+1] = 0; b.shcell[v4+2] = 0; b.shcell[v4+3] = 0;
         }
       }
-      for (let k = 0; k < sm.count; k++) b.idx.push(sm.indices[k] + base);
-      b.vbase += vc;
+      for (let k = 0; k < sm.count; k++) b.idx[b.ic++] = sm.indices[k] + base;
+      b.vc = newV;
     }
   }
   for (const b of buckets.values()) {
@@ -1318,20 +1348,21 @@ function buildStaticDraws(scene) {
     gl.bindVertexArray(vao);
     const bind = (loc, arr, size) => {
       const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
     };
-    bind(0, b.pos, 3); bind(1, b.nrm, 3); bind(2, b.uv, 2);
-    bind(3, b.lmu, 2); bind(4, b.ls0, 3); bind(5, b.ls1, 3); bind(6, b.tan, 4); bind(7, b.cell, 4);
-    bind(8, b.shu, 2); bind(9, b.shcell, 4);
+    bind(0, b.pos.subarray(0, b.vc * 3), 3); bind(1, b.nrm.subarray(0, b.vc * 3), 3); bind(2, b.uv.subarray(0, b.vc * 2), 2);
+    bind(3, b.lmu.subarray(0, b.vc * 2), 2); bind(4, b.ls0.subarray(0, b.vc * 3), 3); bind(5, b.ls1.subarray(0, b.vc * 3), 3);
+    bind(6, b.tan.subarray(0, b.vc * 4), 4); bind(7, b.cell.subarray(0, b.vc * 4), 4);
+    bind(8, b.shu.subarray(0, b.vc * 2), 2); bind(9, b.shcell.subarray(0, b.vc * 4), 4);
     const ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(b.idx), gl.STATIC_DRAW);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, b.idx.subarray(0, b.ic), gl.STATIC_DRAW);
     gl.bindVertexArray(null);
     const draw = {
-      vao, count: b.idx.length, type: gl.UNSIGNED_INT,
+      vao, count: b.ic, type: gl.UNSIGNED_INT,
       color: b.color, tex: b.tex, uvScale: b.uvScale, additive: b.additive, masked: b.masked, shade: b.shade,
       translucent: b.translucent, opacity: b.opacity, reflTex: b.reflTex, reflMode: b.reflTex ? 1.0 : 0.0,
-      reflScale: b.reflScale, center: b.translucent ? [b.cx / Math.max(1, b.vbase), b.cy / Math.max(1, b.vbase), b.cz / Math.max(1, b.vbase)] : null,
+      reflScale: b.reflScale, center: b.translucent ? [b.cx / Math.max(1, b.vc), b.cy / Math.max(1, b.vc), b.cz / Math.max(1, b.vc)] : null,
       specColor: b.specColor, specPow: b.specPow,
       emissive: b.emissive, normalTex: b.normalTex, detailTex: b.detailTex, normalScale: b.normalScale, detailScale: b.detailScale, authSun: b.authSun, env: b.env,
       vlm: b.vlm ? 1 : 0, hasShadow: b.hasShadow, sunRel: b.sunRel, lodOwner: b.lodOwner, lodLevel: b.lodLevel,
@@ -2329,12 +2360,14 @@ function transformPoint(M, x, y, z, out) {
 function parseCollision(ab) {
   const dv = new DataView(ab);
   const nTris = dv.getUint32(0, true), nBoxes = dv.getUint32(4, true);
-  const tris = new Float32Array(nTris * 9);
-  let off = 8;
-  for (let i = 0; i < nTris * 9; i++, off += 4) tris[i] = dv.getFloat32(off, true);
+  // Packed tri block starts at byte 8 (4-byte aligned on a fetched ArrayBuffer).
+  const tris = (ab.byteOffset & 3) === 0
+    ? new Float32Array(ab, 8, nTris * 9)
+    : (() => { const t = new Float32Array(nTris * 9); for (let i = 0; i < t.length; i++) t[i] = dv.getFloat32(8 + i * 4, true); return t; })();
+  const boxesOff = 8 + nTris * 9 * 4;
   const boxes = [];
   for (let i = 0; i < nBoxes; i++) {
-    const o = off + i * 40;
+    const o = boxesOff + i * 40;
     boxes.push({
       cx: dv.getFloat32(o, true), cz: dv.getFloat32(o + 4, true),
       axx: dv.getFloat32(o + 8, true), axz: dv.getFloat32(o + 12, true),
@@ -2344,18 +2377,21 @@ function parseCollision(ab) {
     });
   }
   let nHulls = 0, nHullTris = 0;
-  const hullOff = off + nBoxes * 40;
+  const hullOff = boxesOff + nBoxes * 40;
   if (ab.byteLength >= hullOff + 8) {
     nHulls = dv.getUint32(hullOff, true);
     nHullTris = dv.getUint32(hullOff + 4, true);
   }
   // Per-triangle bounds + unit normals for support, pawn blocking, camera
-  // collision and ragdoll sphere contacts, plus an XZ spatial grid (512-unit
-  // cells) so each query only visits nearby map triangles.
+  // collision and ragdoll sphere contacts. Spatial grid is a dense counting-
+  // sort CSR over 512-unit XZ cells (690x1223 map extent): startup builds
+  // 1.8M cell entries in typed arrays instead of 213k JS arrays/Map, and
+  // queries read contiguous Int32Array slices.
   const triBounds = new Float32Array(nTris * 6);
   const triNormals = new Float32Array(nTris * 3);
-  const CELL = 512, cells = new Map(), largeTris = [];
-  for (let t = 0, o = 0; t < nTris * 9; t += 9, o += 6) {
+  const CELL = 512;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let t = 0, o = 0, ti = 0; ti < nTris; t += 9, o += 6, ti++) {
     const ax = tris[t], ay = tris[t+1], az = tris[t+2];
     const bx = tris[t+3], by = tris[t+4], bz = tris[t+5];
     const cx = tris[t+6], cy = tris[t+7], cz = tris[t+8];
@@ -2364,24 +2400,59 @@ function parseCollision(ab) {
     const mnz = Math.min(az, bz, cz), mxz = Math.max(az, bz, cz);
     triBounds[o] = mnx; triBounds[o+1] = mny; triBounds[o+2] = mnz;
     triBounds[o+3] = mxx; triBounds[o+4] = mxy; triBounds[o+5] = mxz;
+    if (mnx < minX) minX = mnx; if (mxx > maxX) maxX = mxx;
+    if (mnz < minZ) minZ = mnz; if (mxz > maxZ) maxZ = mxz;
     const e1x = bx-ax, e1y = by-ay, e1z = bz-az, e2x = cx-ax, e2y = cy-ay, e2z = cz-az;
     let nx = e1y*e2z - e1z*e2y, ny = e1z*e2x - e1x*e2z, nz = e1x*e2y - e1y*e2x;
     const nl = Math.hypot(nx, ny, nz) || 1;
-    const ti = t / 9;
     triNormals[ti*3] = nx / nl; triNormals[ti*3+1] = ny / nl; triNormals[ti*3+2] = nz / nl;
-    const ix0 = Math.floor(mnx / CELL), ix1 = Math.floor(mxx / CELL);
-    const iz0 = Math.floor(mnz / CELL), iz1 = Math.floor(mxz / CELL);
-    if ((ix1 - ix0 + 1) * (iz1 - iz0 + 1) > 4096) { largeTris.push(ti); continue; }
-    for (let ix = ix0; ix <= ix1; ix++) for (let iz = iz0; iz <= iz1; iz++) {
-      const key = (ix + 32768) * 65536 + (iz + 32768);
-      let arr = cells.get(key);
-      if (!arr) { arr = []; cells.set(key, arr); }
-      arr.push(ti);
+  }
+  const ix0g = Math.floor(minX / CELL), ix1g = Math.floor(maxX / CELL);
+  const iz0g = Math.floor(minZ / CELL), iz1g = Math.floor(maxZ / CELL);
+  const nx = ix1g - ix0g + 1, nz = iz1g - iz0g + 1;
+  const cellCount = nx * nz;
+  const counts = new Uint32Array(cellCount);
+  const largeList = [];
+  let populated = 0;
+  // Pass B: count entries per cell (triangles spanning >4096 cells go to the global list).
+  for (let ti = 0; ti < nTris; ti++) {
+    const o = ti * 6;
+    const ix0 = Math.floor(triBounds[o] / CELL), ix1 = Math.floor(triBounds[o+3] / CELL);
+    const iz0 = Math.floor(triBounds[o+2] / CELL), iz1 = Math.floor(triBounds[o+5] / CELL);
+    if ((ix1 - ix0 + 1) * (iz1 - iz0 + 1) > 4096) { largeList.push(ti); continue; }
+    for (let ix = ix0; ix <= ix1; ix++) {
+      const row = (ix - ix0g) * nz;
+      for (let iz = iz0; iz <= iz1; iz++) {
+        const ci = row + (iz - iz0g);
+        if (counts[ci]++ === 0) populated++;
+      }
     }
   }
+  const offsets = new Uint32Array(cellCount + 1);
+  let acc = 0;
+  for (let i = 0; i < cellCount; i++) { offsets[i] = acc; acc += counts[i]; }
+  offsets[cellCount] = acc;
+  const cellTris = new Int32Array(acc);
+  const cursor = offsets.slice(0, cellCount);
+  // Pass C: fill contiguous cell slices.
+  for (let ti = 0; ti < nTris; ti++) {
+    const o = ti * 6;
+    const ix0 = Math.floor(triBounds[o] / CELL), ix1 = Math.floor(triBounds[o+3] / CELL);
+    const iz0 = Math.floor(triBounds[o+2] / CELL), iz1 = Math.floor(triBounds[o+5] / CELL);
+    if ((ix1 - ix0 + 1) * (iz1 - iz0 + 1) > 4096) continue;
+    for (let ix = ix0; ix <= ix1; ix++) {
+      const row = (ix - ix0g) * nz;
+      for (let iz = iz0; iz <= iz1; iz++) {
+        const ci = row + (iz - iz0g);
+        cellTris[cursor[ci]++] = ti;
+      }
+    }
+  }
+  const largeTris = Int32Array.from(largeList);
   let nWallTris = 0;
   for (let ti = 0; ti < nTris; ti++) if (Math.abs(triNormals[ti*3+1]) < 0.6) nWallTris++;
-  return { tris, boxes, nTris, nBoxes, nHulls, nHullTris, nWallTris, triBounds, triNormals, grid: { CELL, cells, largeTris },
+  return { tris, boxes, nTris, nBoxes, nHulls, nHullTris, nWallTris, triBounds, triNormals,
+    grid: { CELL, offsets, cellTris, largeTris, ix0: ix0g, iz0: iz0g, nx, nz, cellCount: populated },
     candList: [], candStamp: new Int32Array(nTris), queryId: 0 };
 }
 // Collect triangle indices whose grid cells overlap the XZ box. Results are
@@ -2396,21 +2467,32 @@ function collectTrisInBox(x0, z0, x1, z1) {
   }
   const q = ++c.queryId, stamp = c.candStamp;
   const g = c.grid, CELL = g.CELL;
-  const ix0 = Math.floor(x0 / CELL), ix1 = Math.floor(x1 / CELL);
-  const iz0 = Math.floor(z0 / CELL), iz1 = Math.floor(z1 / CELL);
-  for (let ix = ix0; ix <= ix1; ix++) for (let iz = iz0; iz <= iz1; iz++) {
-    const arr = g.cells.get((ix + 32768) * 65536 + (iz + 32768));
-    if (!arr) continue;
-    for (let k = 0; k < arr.length; k++) {
-      const ti = arr[k];
-      if (stamp[ti] !== q) { stamp[ti] = q; list.push(ti); }
+  let ix0 = Math.floor(x0 / CELL), ix1 = Math.floor(x1 / CELL);
+  let iz0 = Math.floor(z0 / CELL), iz1 = Math.floor(z1 / CELL);
+  if (ix0 < g.ix0) ix0 = g.ix0; if (ix1 >= g.ix0 + g.nx) ix1 = g.ix0 + g.nx - 1;
+  if (iz0 < g.iz0) iz0 = g.iz0; if (iz1 >= g.iz0 + g.nz) iz1 = g.iz0 + g.nz - 1;
+  const offs = g.offsets, ct = g.cellTris;
+  for (let ix = ix0; ix <= ix1; ix++) {
+    const row = (ix - g.ix0) * g.nz;
+    for (let iz = iz0; iz <= iz1; iz++) {
+      const ci = row + (iz - g.iz0);
+      const e = offs[ci + 1];
+      for (let k = offs[ci]; k < e; k++) {
+        const ti = ct[k];
+        if (stamp[ti] !== q) { stamp[ti] = q; list.push(ti); }
+      }
     }
   }
-  for (let k = 0; k < g.largeTris.length; k++) {
-    const ti = g.largeTris[k];
-    if (stamp[ti] !== q) { stamp[ti] = q; list.push(ti); }
+  const lt = g.largeTris;
+  for (let k = 0; k < lt.length; k++) {
+    const ti = lt[k];
+    if (stamp[ti] !== q && triPassesBox(c, ti, x0, z0, x1, z1)) { stamp[ti] = q; list.push(ti); }
   }
   return list;
+}
+function triPassesBox(c, ti, x0, z0, x1, z1) {
+  const b = ti * 6, tb = c.triBounds;
+  return !(tb[b + 3] < x0 || tb[b] > x1 || tb[b + 5] < z0 || tb[b + 2] > z1);
 }
 // Highest walkable surface at (x,z) not above maxTop: all collision triangles
 // (brushes + bodyless render fallback) plus tops of cooked OBBs.
@@ -3917,11 +3999,14 @@ function wallContactNote(c, obj, x, z, feetY, nx, nz, ny, top, pen, kind) {
     if (g) {
       const CELL = g.CELL, ix = Math.floor(x / CELL), iz = Math.floor(z / CELL);
       let bestTop = top;
+      const offs = g.offsets, ct = g.cellTris;
       for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
-        const arr = g.cells.get((ix + dx + 32768) * 65536 + (iz + dz + 32768));
-        if (!arr) continue;
-        for (let k = 0; k < arr.length; k++) {
-          const ti = arr[k];
+        const cx = ix + dx, cz = iz + dz;
+        if (cx < g.ix0 || cx >= g.ix0 + g.nx || cz < g.iz0 || cz >= g.iz0 + g.nz) continue;
+        const ci = (cx - g.ix0) * g.nz + (cz - g.iz0);
+        const e = offs[ci + 1];
+        for (let k = offs[ci]; k < e; k++) {
+          const ti = ct[k];
           const tnx = c.triNormals[ti * 3], tny = c.triNormals[ti * 3 + 1], tnz = c.triNormals[ti * 3 + 2];
           if (Math.abs(tny) >= 0.5) continue;
           if (tnx * nx + tnz * nz < 0.8) continue;
@@ -4506,6 +4591,10 @@ function animate(now) {
 }
 
 async function init() {
+  const _lt = { shaderCompileMs: +_shaderCompileMs.toFixed(1) };
+  state.loadTimings = _lt;
+  let _t = performance.now();
+  const _initStart = _t;
   const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta, skyAb] = await Promise.all([
     fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
     fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
@@ -4516,9 +4605,14 @@ async function init() {
     fetch('assets/audio_meta.json').then(r => { if (!r.ok) throw new Error('audio_meta.json ' + r.status); return r.json(); }),
     fetch('assets/sky.bin').then(r => { if (!r.ok) throw new Error('sky.bin ' + r.status); return r.arrayBuffer(); }),
   ]);
+  _lt.fetchWaitMs = +(performance.now() - _t).toFixed(1);
   state.audio.meta = audioMeta;
+  _t = performance.now();
   scene = parseScene(ab);
+  _lt.parseSceneMs = +(performance.now() - _t).toFixed(1);
+  _t = performance.now();
   state.collision = parseCollision(colAb);
+  _lt.parseCollisionMs = +(performance.now() - _t).toFixed(1);
   // Load every material texture referenced by the authentic world in parallel,
   // plus the 64-tile pad atlas and the goat skin.
   const jobs = [
@@ -4534,7 +4628,28 @@ async function init() {
   for (const [name, path] of Object.entries(scene.header.textures || {})) {
     jobs.push([name, 'assets/' + path, 0.0]);
   }
-  const loaded = await Promise.all(jobs.map(j => loadTexture(j[1], [128,128,128,255], j[2])));
+  // Kick off every texture download/decode/upload concurrently instead of
+  // awaiting the world material batch before starting lightmaps/cubemaps/sky.
+  _t = performance.now();
+  const _loadT0 = _t;
+  const skyMeshLocal = parseSky(skyAb);
+  const jobsP = Promise.all(jobs.map(j => loadTexture(j[1], [128,128,128,255], j[2])))
+    .then(v => { _lt.texturesMs = +(performance.now() - _loadT0).toFixed(1); return v; });
+  const lmP = Promise.all([
+    loadTexture('assets/lm_avg.webp', [0,0,0,255], 0.0, false, false),
+    loadTexture('assets/lm_dir.webp', [0,0,0,255], 0.0, false, false),
+    loadTexture('assets/lm_shadow.webp', [255,255,255,255], 0.0, false, false),
+  ]).then(v => { _lt.lmAtlasesMs = +(performance.now() - _loadT0).toFixed(1); return v; });
+  const cubeP = Promise.all([
+    loadTexture('assets/tex/Level_02_cube.webp', [128,128,128,255], 0.0, false, true),
+    loadTexture('assets/tex/Metal_TexCube_02_cube.webp', [128,128,128,255], 0.0, false, true),
+  ]).then(v => { _lt.cubeTexMs = +(performance.now() - _loadT0).toFixed(1); return v; });
+  const skyP = Promise.all([
+    loadTexture(skyMeshLocal.header.textures.cloud, [128,128,128,255], 0.0, false, true),
+    loadTexture(skyMeshLocal.header.textures.cloudNormal, [128,128,255,255], 0.0, false, true),
+    loadTexture(skyMeshLocal.header.textures.stars, [0,0,0,255], 0.0, false, true),
+  ]).then(v => { _lt.skyMs = +(performance.now() - _loadT0).toFixed(1); return v; });
+  const loaded = await jobsP;
   const byName = {};
   textures = { byName };
   jobs.forEach((j, i) => {
@@ -4543,41 +4658,45 @@ async function init() {
   });
   // Authentic UE3 lightmap atlases (average + directional max component), linear data.
   // Lightmap atlases: no mipmaps (cell-packed atlas; mips bleed between cells).
-  const lmAtlases = await Promise.all([
-    loadTexture('assets/lm_avg.webp', [0,0,0,255], 0.0, false, false),
-    loadTexture('assets/lm_dir.webp', [0,0,0,255], 0.0, false, false),
-    loadTexture('assets/lm_shadow.webp', [255,255,255,255], 0.0, false, false),
-  ]);
+  const lmAtlases = await lmP;
   textures.lm_avg = lmAtlases[0];
   textures.lm_dir = lmAtlases[1];
   textures.lm_shadow = lmAtlases[2];
   // Authentic UE3 reflection cubemaps (2x3 face atlases, no vertical flip: D3D face layout)
-  const cubeTex = await Promise.all([
-    loadTexture('assets/tex/Level_02_cube.webp', [128,128,128,255], 0.0, false, true),
-    loadTexture('assets/tex/Metal_TexCube_02_cube.webp', [128,128,128,255], 0.0, false, true),
-  ]);
+  const cubeTex = await cubeP;
   textures.cube = { Level_02: cubeTex[0], Metal_TexCube_02: cubeTex[1] };
   // Authentic SM_SkySphere geometry + procedurally-authored afternoon/space skies.
-  skyMesh = parseSky(skyAb);
-  const skyTexes = await Promise.all([
-    loadTexture(skyMesh.header.textures.cloud, [128,128,128,255], 0.0, false, true),
-    loadTexture(skyMesh.header.textures.cloudNormal, [128,128,255,255], 0.0, false, true),
-    loadTexture(skyMesh.header.textures.stars, [0,0,0,255], 0.0, false, true),
-  ]);
+  const skyTexes = await skyP;
+  skyMesh = skyMeshLocal;
   skyTex = { cloud: skyTexes[0], cloudNormal: skyTexes[1], stars: skyTexes[2] };
   state.lmAtlasNoMip = true;
+  _lt.texturesTotalMs = +(performance.now() - _loadT0).toFixed(1);
   // Real authored prop actors become the dynamic physics bodies before merged
   // static draws are built, so their static copies are excluded (no duplicates).
+  _t = performance.now();
   initPhysicsProps(authPropData);
+  _lt.physicsPropsMs = +(performance.now() - _t).toFixed(1);
   // Keep vertex buffers and index buffers around for the instanced pad VAOs.
+  _t = performance.now();
   setupMeshBufferRefs();
+  _lt.meshRefsMs = +(performance.now() - _t).toFixed(1);
+  _t = performance.now();
   buildPadBatches();
+  _lt.padBatchesMs = +(performance.now() - _t).toFixed(1);
+  _t = performance.now();
   setupMeshesInstancing();
+  _lt.instancingMs = +(performance.now() - _t).toFixed(1);
+  _t = performance.now();
   buildStaticDraws(scene);
+  _lt.staticDrawsMs = +(performance.now() - _t).toFixed(1);
   goatModel = scene.meshes['Goat'];
   padAtlasTex = textures.pad_atlas;
+  _t = performance.now();
   buildDancer(dancerData);
+  _lt.dancerMs = +(performance.now() - _t).toFixed(1);
+  _t = performance.now();
   buildGoatRig(goatRigData);
+  _lt.goatRigMs = +(performance.now() - _t).toFixed(1);
   const catCounts = {};
   for (const p of padList) catCounts[p.cat] = (catCounts[p.cat] || 0) + 1;
   state.padCount = padList.length;
@@ -4633,10 +4752,15 @@ async function init() {
   if (q.has('pitch')) state.camPitch = parseFloat(q.get('pitch')) * Math.PI / 180;
   if (q.has('dist')) state.camDist = parseFloat(q.get('dist'));
   state.goat.yaw = state.camYaw;
+  _t = performance.now();
   buildRagdoll(ragdollData);
+  _lt.ragdollMs = +(performance.now() - _t).toFixed(1);
+  _t = performance.now();
   setupTriggerKeys();
   computeViews();
   updateLitInstances();
+  _lt.tailMs = +(performance.now() - _t).toFixed(1);
+  _lt.initTotalMs = +(performance.now() - _initStart).toFixed(1);
 
   const dbg = gl.getExtension('WEBGL_debug_renderer_info');
   state.renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
@@ -4749,7 +4873,7 @@ async function init() {
     hullTris: state.collision ? state.collision.nHullTris : 0,
     groundTris: state.collision ? state.collision.nTris : 0,
     wallTris: state.collision ? state.collision.nWallTris : 0,
-    gridCells: state.collision && state.collision.grid ? state.collision.grid.cells.size : 0,
+    gridCells: state.collision && state.collision.grid ? state.collision.grid.cellCount : 0,
     largeTris: state.collision && state.collision.grid ? state.collision.grid.largeTris.length : 0,
     x: state.goat.x, z: state.goat.z, y: state.goat.y,
     supportTop: state.supportTop, groundY: state.groundY,
