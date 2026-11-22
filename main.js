@@ -944,6 +944,13 @@ function parseSky(arrayBuffer) {
 }
 
 // ---------- scene state ----------
+// Authored GGCameraModeOrbital gameplay defaults, confirmed by a fresh native
+// Level_MMO_Launchpad query (reference/native-default-camera.txt): boom 420,
+// look-at offset +50 (UE Z), initial pitch -3072 rotators = -16.875 deg, hFOV 70.
+// The historical reference.png browser frame was captured with a closer look-at
+// reference bookmark uses the closer look-at offset/pitch and longer boom (495/45/-15.875).
+const CAM_DEFAULT_DIST = 420, CAM_DEFAULT_TARGET_Y_OFF = 50, CAM_DEFAULT_PITCH_DEG = -16.875;
+const REF_VIEW_DIST = 495, REF_VIEW_TARGET_Y_OFF = 45, REF_VIEW_PITCH_DEG = -15.875;
 const state = {
   ready: false,
   frames: 0,
@@ -979,8 +986,8 @@ const state = {
   pawnTime: 0, triedPerfectLanding: false, triedJumpTime: -100,
   impactEvents: [],
   camYaw: 28.30078125 * Math.PI / 180,
-  camPitch: -15.875 * Math.PI / 180,
-  camDist: 495,
+  camPitch: CAM_DEFAULT_PITCH_DEG * Math.PI / 180,
+  camDist: CAM_DEFAULT_DIST,
   hfov: 70 * Math.PI / 180,
   aspect: 1280 / 720,
   vfov: 2 * Math.atan(Math.tan(35 * Math.PI / 180) * 720 / 1280),
@@ -999,7 +1006,7 @@ const state = {
   viewName: 'spawn',
   groundY: 35.8, supportTop: 0, collisionHits: 0, collision: null,
   viewOverride: null,
-  camTargetYOff: 45,
+  camTargetYOff: CAM_DEFAULT_TARGET_Y_OFF,
   dancerScreenBBox: [0, 0, 0, 0],
   triggerPads: [],
   closeupPad: -1,
@@ -3825,6 +3832,13 @@ function computeViews() {
   }
   // exterior map context: looking across the extracted UE3 house facade, balcony, beech trees and sky
   views.window = { eye: [40000, 20000, 120000], target: [30000, 20000, 320000] };
+  // Historical reference frame framing bookmark used only by the visual parity
+  // gameplay uses the native defaults (420/50/-16.875) above.
+  // gameplay uses the native defaults (420/50/-16.875) above.
+  {
+    const refTarget = [state.goat.x, state.groundY + state.goat.y + REF_VIEW_TARGET_Y_OFF, state.goat.z];
+    views.spawn_reference = eyeFor(state.camYaw, REF_VIEW_PITCH_DEG * Math.PI / 180, REF_VIEW_DIST, refTarget);
+  }
   // Authentic desk prop cluster at authored transforms (Thermos_02, Tools_Book_02,
   // paperboxes, papers); no staged props near the board.
   views.authentic_props = { eye: [42000, 9500, -16000], target: [25500, 500, -1800] };
@@ -4719,9 +4733,9 @@ async function init() {
 
   const cam = scene.header.camera || {};
   state.camYaw = (cam.yawDeg ?? -118.24) * Math.PI / 180;
-  state.camPitch = -15.875 * Math.PI / 180;
-  state.camDist = 495;
-  state.camTargetYOff = 45;
+  state.camPitch = CAM_DEFAULT_PITCH_DEG * Math.PI / 180;
+  state.camDist = CAM_DEFAULT_DIST;
+  state.camTargetYOff = CAM_DEFAULT_TARGET_Y_OFF;
   state.hfov = (cam.hfovDeg ?? 70) * Math.PI / 180;
   resizeViewport();
   state.goat.x = scene.header.spawn ? scene.header.spawn[0] : 14321.0859375;
@@ -4922,9 +4936,9 @@ async function init() {
     state.lastLanding = null;
     state.wasRagdollStartedByPlayer = false; state.comboBreakTime = 0;
     state.camYaw = (scene.header.camera.yawDeg ?? -118.24) * Math.PI / 180;
-    state.camPitch = -15.875 * Math.PI / 180;
-    state.camDist = 495;
-    state.camTargetYOff = 45;
+    state.camPitch = CAM_DEFAULT_PITCH_DEG * Math.PI / 180;
+    state.camDist = CAM_DEFAULT_DIST;
+    state.camTargetYOff = CAM_DEFAULT_TARGET_Y_OFF;
     state.goat.yaw = state.camYaw;
     state.goat.clip = 'Idle'; state.goat.speed = 0;
     state.groundSpeedForward = WALK_SPEED;
