@@ -973,7 +973,12 @@ const state = {
   thermosCycle: 0,
   transportLog: [],
   ledOverlayDraws: [],
-  goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, vx: 0, vz: 0, grounded: true, yaw: 0, onPad: null, clip: 'Idle', speed: 0, wallRun: false, wrNx: 0, wrNz: 0, wrTime: 0, wrAimX: 0, wrAimY: 0, wrLean: 0, wallTop: 0, readyToWallRun: true },
+  goat: { x: -14321.0859375, z: 15374.7109375, y: 0, vy: 0, vx: 0, vz: 0, grounded: true, yaw: 0, onPad: null, clip: 'Idle', speed: 0, wallRun: false, wrNx: 0, wrNz: 0, wrTime: 0, wrAimX: 0, wrAimY: 0, wrLean: 0, wallTop: 0, readyToWallRun: true,
+
+    // Explicit wall-attached body basis (smoothly blended in/out). Target
+    // body-up = wall normal, forward = tangential travel (horizontal tangent +
+    // climb velocity); render columns are [right, up, -forward] in app space.
+    wallBasis: { blend: 0, tux: 0, tuy: 1, tuz: 0, tfx: 0, tfy: 0, tfz: 1, ux: 0, uy: 1, uz: 0, fx: 0, fy: 0, fz: 1, rx: -1, ry: 0, rz: 0 } },
   wallContact: null, wallRunCooldown: 0, wallRunEvents: [], wallRunJumps: 0,
   groundSpeedForward: 500,
   airRefine: { active: false, oldVx: 0, oldVz: 0, oldVy: 0, oldX: 0, oldZ: 0, oldAbsH: 0 },
@@ -991,7 +996,7 @@ const state = {
   hfov: 70 * Math.PI / 180,
   aspect: 1280 / 720,
   vfov: 2 * Math.atan(Math.tan(35 * Math.PI / 180) * 720 / 1280),
-  audio: { ctx: null, master: null, buffers: new Map(), loading: new Set(), voices: 0, scheduled: 0, unlocked: false, meta: null, colEnd: [], colSource: [], colKey: [] },
+  audio: { ctx: null, master: null, buffers: new Map(), loading: new Set(), pending: new Map(), decodeQueue: [], decodeActive: 0, priorityKeys: new Set(), decodeStats: { count: 0, totalMs: 0, maxMs: 0 }, voices: 0, scheduled: 0, unlocked: false, meta: null, colEnd: [], colSource: [], colKey: [] },
   renderer: '',
   audioRms: {},
   physicsBodies: 4,
@@ -1009,6 +1014,9 @@ const state = {
   camTargetYOff: CAM_DEFAULT_TARGET_Y_OFF,
   dancerScreenBBox: [0, 0, 0, 0],
   triggerPads: [],
+  padTriggers: null, padTriggersLoaded: 0, padBounceUp: 2200,
+  padGoatTouch: new Uint8Array(64),
+  padBounceEvents: [], padBounceCount: 0, justLandedPadImpact: 0,
   closeupPad: -1,
   views: {},
 };
@@ -1436,7 +1444,7 @@ function ensureAudio() {
   // game's default pad is audible on its first step, never a filler tone).
   for (const idx of state.active) {
     const p = padList[idx];
-    if (p) loadPadBuffer(p);
+    if (p) loadPadBuffer(p, true);
   }
   // Kick the authentic sample bank lazily after the user gesture / first playable frame.
   startAudioPrefetch();
@@ -1456,37 +1464,121 @@ function decodeContext() {
   }
   return offlineDecodeCtx;
 }
-function loadPadBuffer(p) {
+function loadPadBuffer(p, priority = false) {
   const a = state.audio;
   const decCtx = decodeContext();
-  if (!decCtx || a.buffers.has(p.audioKey) || a.loading.has(p.audioKey)) return Promise.resolve();
+  if (!p || !decCtx || a.buffers.has(p.audioKey)) return Promise.resolve();
+  if (a.loading.has(p.audioKey)) {
+    if (priority) {
+      const queued = a.decodeQueue && a.decodeQueue.find(j => j.key === p.audioKey);
+      if (queued) { queued.priority = true; pumpAudioDecodeQueue(); }
+      else a.priorityKeys.add(p.audioKey);
+    }
+    return a.pending.get(p.audioKey) || Promise.resolve();
+  }
   a.loading.add(p.audioKey);
-  return fetch(`assets/audio/${p.audioKey}.ogg`)
+  if (priority) a.priorityKeys.add(p.audioKey);
+  let finishJob;
+  const pending = new Promise(resolve => { finishJob = resolve; });
+  a.pending.set(p.audioKey, pending);
+  fetch(`assets/audio/${p.audioKey}.ogg`)
     .then(r => { if (!r.ok) throw new Error('audio ' + r.status); return r.arrayBuffer(); })
-    .then(buf => decCtx.decodeAudioData(buf))
-    .then(decoded => { a.buffers.set(p.audioKey, decoded); if (a.ctx && a.ctx.state === 'running') schedulerTick(); })
-    .catch(err => { console.warn('audio load failed', p.audioKey, err); })
-    .finally(() => a.loading.delete(p.audioKey));
+    .then(buf => {
+      a.decodeQueue.push({
+        key: p.audioKey, buf,
+        priority: priority || a.priorityKeys.has(p.audioKey),
+        resolve: () => { a.pending.delete(p.audioKey); a.loading.delete(p.audioKey); finishJob(); },
+      });
+      a.priorityKeys.delete(p.audioKey);
+      pumpAudioDecodeQueue();
+    })
+    .catch(err => {
+      console.warn('audio load failed', p.audioKey, err);
+      a.priorityKeys.delete(p.audioKey);
+      a.pending.delete(p.audioKey);
+      a.loading.delete(p.audioKey);
+      finishJob();
+    });
+  return pending;
+}
+// Firefox's Vorbis decodeAudioData work overlaps badly when the lazy bank
+// prefetch and an interactive pad selection decode at the same time (first
+// activation waited up to 262 ms in the 15 s cold trace). Serialize decodes
+// (up to 4 in flight for the background bank), let selected pads jump the
+// queue, and pause background starts while pads are being tapped. Prefetch can
+// still fetch the next OGG while decodes are running and starts after the
+// first playable frame instead of waiting for the first pointer gesture.
+const AUDIO_DECODE_CONCURRENCY = 4;
+const AUDIO_PAD_QUIET_MS = 500;
+function audioPadBusy() {
+  return state.lastPadActivityAt > 0 && performance.now() - state.lastPadActivityAt < AUDIO_PAD_QUIET_MS;
+}
+function pumpAudioDecodeQueue() {
+  const a = state.audio;
+  if (!a.decodeQueue) return;
+  if (a.decodeActive === undefined) a.decodeActive = 0;
+  while (a.decodeActive < AUDIO_DECODE_CONCURRENCY && a.decodeQueue.length) {
+    const q = a.decodeQueue;
+    let best = -1;
+    for (let i = 0; i < q.length; i++) {
+      if (q[i].priority) { best = i; break; }
+    }
+    // Background decodes yield while the player is actively tapping pads; any
+    // queued job for a pad that just became active is promoted above.
+    if (best < 0 && audioPadBusy()) {
+      if (!a.decodeResumeTimer) {
+        a.decodeResumeTimer = setTimeout(() => {
+          a.decodeResumeTimer = 0;
+          pumpAudioDecodeQueue();
+        }, AUDIO_PAD_QUIET_MS);
+      }
+      return;
+    }
+    if (best < 0) best = 0;
+    const job = q.splice(best, 1)[0];
+    const decCtx = decodeContext();
+    if (!decCtx) { job.resolve(); continue; }
+    a.decodeActive++;
+    const t0 = performance.now();
+    let decoding;
+    try { decoding = decCtx.decodeAudioData(job.buf); } catch (e) { decoding = Promise.reject(e); }
+    Promise.resolve(decoding).then(decoded => {
+      a.buffers.set(job.key, decoded);
+      if (a.ctx && a.ctx.state === 'running') schedulerTick();
+    }).catch(err => {
+      console.warn('audio decode failed', job.key, err);
+    }).finally(() => {
+      const dt = performance.now() - t0;
+      a.decodeStats.count++;
+      a.decodeStats.totalMs += dt;
+      if (dt > a.decodeStats.maxMs) a.decodeStats.maxMs = dt;
+      a.decodeActive--;
+      job.resolve();
+      pumpAudioDecodeQueue();
+    });
+  }
 }
 function startAudioPrefetch() {
   if (audioFetcherStarted) return;
   audioFetcherStarted = true;
-  // Fetch the authentic 64-pad bank after the app is already playable, 1 at a time.
+  // Fetch the authentic 64-pad bank after the app is already playable.
   let idx = 0;
   const pump = () => {
-    if (!state.audio.ctx || idx >= padList.length) return;
-    const p = padList[idx++];
+    if (idx >= padList.length) return;
+    if (audioPadBusy()) { setTimeout(pump, 100); return; }
     const a = state.audio;
+    if (a.loading.size >= AUDIO_DECODE_CONCURRENCY * 2) { setTimeout(pump, 40); return; }
+    const p = padList[idx++];
     if (!a.buffers.has(p.audioKey) && !a.loading.has(p.audioKey)) {
-      loadPadBuffer(p);
-      setTimeout(pump, 140);
+      loadPadBuffer(p, false);
+      setTimeout(pump, 40);
     } else {
       // Priority/default keys are already in flight or decoded; do not spend
       // the spacing delay on them.
       setTimeout(pump, 0);
     }
   };
-  setTimeout(pump, 250);
+  setTimeout(pump, 120);
 }
 function audioMetaFor(key, buffer) {
   const meta = state.audio.meta && state.audio.meta[key];
@@ -1541,7 +1633,7 @@ function startColumnCue(col, p, when, reason) {
   if (!a || !a.ctx || !p) return false;
   const buf = a.buffers.get(p.audioKey);
   if (!buf) {
-    loadPadBuffer(p);
+    loadPadBuffer(p, true);
     if (!a.columnLog) a.columnLog = [];
     if (a.colKey[col] !== p.audioKey + ':pending') {
       a.colKey[col] = p.audioKey + ':pending';
@@ -1617,8 +1709,9 @@ function activatePad(p, source) {
   if (!state.active.has(p.index)) {
     state.active.add(p.index);
     state.padActivations++;
+    state.lastPadActivityAt = performance.now();
     state.inputEvents.push({ type: 'pad-activate', gu: p.gu, gv: p.gv, key: p.audioKey, source, t: performance.now() });
-    loadPadBuffer(p);
+    loadPadBuffer(p, true);
     stageColumnSelection(p, source);
   }
   updateLitInstances();
@@ -2344,6 +2437,210 @@ function findPadAt(x, z) {
   }
   return bestD === 0 ? best : null;
 }
+
+// ---------- cooked Launchpad pad triggers (SeqEvent_Touch -> SeqAct_SetVelocity) ----------
+// 64 TriggerVolume AABBs from Level_MMO_Launchpad.goat (interactions.json) mapped
+// onto the 64 visual pads by gridU/gridV. Every new overlap fires the authored
+// SetVelocity [0,0,2200] on the touching actor (absolute velocity vector, so
+// horizontal components are cleared) and toggles the pad/column like Kismet
+// ToggleHidden + radio selection. Re-arms only after the actor leaves the box,
+// producing repeated bounces when the goat/prop lands back on a pad.
+function buildPadTriggers(data) {
+  const list = new Array(padList.length).fill(null);
+  const byGrid = new Map();
+  for (const p of padList) byGrid.set(p.gu + ',' + p.gv, p.index);
+  const src = (data && data.triggers) || [];
+  state.padBounceUp = (data && data.velocityUE && data.velocityUE[2]) || 2200;
+  for (const t of src) {
+    const idx = byGrid.get(t.gu + ',' + t.gv);
+    if (idx === undefined) continue;
+    const mn = t.min, mx = t.max;
+    list[idx] = {
+      minX: mn[0], minY: mn[1], minZ: mn[2],
+      maxX: mx[0], maxY: mx[1], maxZ: mx[2],
+      up: (t.velocityUE && t.velocityUE[2]) || state.padBounceUp,
+    };
+  }
+  state.padTriggers = list;
+  state.padTriggersLoaded = src.length;
+  let bx0 = Infinity, by0 = Infinity, bz0 = Infinity, bx1 = -Infinity, by1 = -Infinity, bz1 = -Infinity;
+  for (const t of list) {
+    if (!t) continue;
+    if (t.minX < bx0) bx0 = t.minX; if (t.minY < by0) by0 = t.minY; if (t.minZ < bz0) bz0 = t.minZ;
+    if (t.maxX > bx1) bx1 = t.maxX; if (t.maxY > by1) by1 = t.maxY; if (t.maxZ > bz1) bz1 = t.maxZ;
+  }
+  state.padTriggerBounds = { minX: bx0, minY: by0, minZ: bz0, maxX: bx1, maxY: by1, maxZ: bz1 };
+  if (!state.padGoatTouch || state.padGoatTouch.length !== list.length) state.padGoatTouch = new Uint8Array(list.length);
+  else state.padGoatTouch.fill(0);
+  for (const p of physicsProps) { p.padTouch = new Uint8Array(list.length); p.padTouchedEver = false; }
+}
+function goatPadOverlapFor(t) {
+  const g = state.goat, ctl = state.ragdollCtl;
+  if (ctl && ctl.active) {
+    const root = ctl.rootBody();
+    if (root) {
+      const x = -root.position.x, y = root.position.y, z = root.position.z;
+      if (x + 25 >= t.minX && x - 25 <= t.maxX &&
+          y + 46 >= t.minY && y - 46 <= t.maxY &&
+          z + 25 >= t.minZ && z - 25 <= t.maxZ) return true;
+    }
+    const bodies = ctl.bodies;
+    for (let i = 0; i < bodies.length; i++) {
+      const p = bodies[i].position;
+      const x = -p.x, y = p.y, z = p.z;
+      if (x + 20 >= t.minX && x - 20 <= t.maxX &&
+          y + 20 >= t.minY && y - 20 <= t.maxY &&
+          z + 20 >= t.minZ && z - 20 <= t.maxZ) return true;
+    }
+    return false;
+  }
+  const y = state.groundY + g.y + 46;
+  return g.x + 25 >= t.minX && g.x - 25 <= t.maxX &&
+    y + 46 >= t.minY && y - 46 <= t.maxY &&
+    g.z + 25 >= t.minZ && g.z - 25 <= t.maxZ;
+}
+function propPadOverlapFor(p, t) {
+  const nx = p.x < t.minX ? t.minX : (p.x > t.maxX ? t.maxX : p.x);
+  const ny = p.y < t.minY ? t.minY : (p.y > t.maxY ? t.maxY : p.y);
+  const nz = p.z < t.minZ ? t.minZ : (p.z > t.maxZ ? t.maxZ : p.z);
+  const dx = p.x - nx, dy = p.y - ny, dz = p.z - nz;
+  return dx * dx + dy * dy + dz * dz <= p.r * p.r;
+}
+function pushPadBounceEvent(ev) {
+  state.padBounceEvents.push(ev);
+  if (state.padBounceEvents.length > 64) state.padBounceEvents.shift();
+  state.inputEvents.push({ type: 'pad-bounce', actor: ev.actor, gu: ev.gu, gv: ev.gv, up: ev.up, t: ev.t });
+}
+function syncPadTouchState() {
+  const list = state.padTriggers;
+  if (!list) return;
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    state.padGoatTouch[i] = t && goatPadOverlapFor(t) ? 1 : 0;
+  }
+  for (const p of physicsProps) {
+    if (!p.padTouch || p.padTouch.length !== list.length) p.padTouch = new Uint8Array(list.length);
+    else p.padTouch.fill(0);
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      if (t && propPadOverlapFor(p, t)) p.padTouch[i] = 1;
+    }
+  }
+}
+function updatePadTriggers() {
+  const list = state.padTriggers;
+  if (!list) return;
+  const now = performance.now();
+  const rag = !!(state.ragdollCtl && state.ragdollCtl.active);
+  const g = state.goat;
+  const gx = g.x, gz = g.z, gy = state.groundY + g.y + 46;
+  const pb = state.padTriggerBounds;
+  const justLandedImpact = state.justLandedPadImpact || 0;
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (!t) continue;
+    const ov = (!rag
+      ? (gx + 25 >= t.minX && gx - 25 <= t.maxX &&
+         gy + 46 >= t.minY && gy - 46 <= t.maxY &&
+         gz + 25 >= t.minZ && gz - 25 <= t.maxZ)
+      : goatPadOverlapFor(t)) ? 1 : 0;
+    if (ov && !state.padGoatTouch[i]) {
+      const up = t.up || state.padBounceUp;
+      let beforeVx = g.vx || 0, beforeVy = g.vy || 0, beforeVz = g.vz || 0;
+      let actor = 'goat';
+      let launch;
+      if (rag) {
+        // Ragdoll: launch only when a body overlapping this volume is moving
+        // downward into it (landing/slam contact), not while rolling across
+        // the pad on the floor.
+        let downVy = 0;
+        const root = state.ragdollCtl.rootBody();
+        if (root) { beforeVx = -root.velocity.x; beforeVy = root.velocity.y; beforeVz = root.velocity.z; }
+        const bodies = state.ragdollCtl.bodies || [];
+        for (let bi = 0; bi < bodies.length; bi++) {
+          const rb = bodies[bi];
+          const p = rb.position, v = rb.velocity;
+          if (!p || !v) continue;
+          const vyl = v.y !== undefined ? v.y : v[1];
+          const x = -p.x, y = p.y, z = p.z;
+          if (x + 20 >= t.minX && x - 20 <= t.maxX &&
+              y + 20 >= t.minY && y - 20 <= t.maxY &&
+              z + 20 >= t.minZ && z - 20 <= t.maxZ && vyl < downVy) downVy = vyl;
+        }
+        launch = downVy < -25;
+        if (launch) state.ragdollCtl.launch([0, 0, up]);
+        actor = 'ragdoll';
+      } else {
+        // Base-game GGTrampolineVolume contact launches only a falling/landing
+        // pawn: walking or standing across the pad enters the volume (Kismet
+        // Touch still toggles the pad) but does NOT apply SeqAct_SetVelocity.
+        const falling = !g.grounded && g.vy < -1;
+        const landed = !g.grounded ? false : justLandedImpact < -1;
+        launch = falling || landed;
+        if (launch) {
+          // SeqAct_SetVelocity sets the full velocity vector (0,0,2200):
+          // horizontal motion is overwritten, not added, and the pawn enters
+          // PHYS_Falling.
+          g.vx = 0; g.vz = 0; g.vy = up;
+          g.grounded = false; g.wallRun = false; g.wrTime = 0; g.readyToWallRun = true;
+          state.landRemain = 0; state.airStart = now;
+          state.fallState = 'rising'; state.fallAirElapsed = 0;
+          state.airRefine.active = false;
+        }
+      }
+      const p = padList[i];
+      const res = p ? togglePad(p, 'step') : null;
+      if (launch) state.padBounceCount++;
+      pushPadBounceEvent({
+        t: +now.toFixed(1), type: launch ? 'pad-bounce' : 'pad-touch', launched: launch,
+        actor, pad: p ? p.gridKey : null, key: p ? p.audioKey : null, gu: p ? p.gu : -1, gv: p ? p.gv : -1,
+        up, before: [+beforeVx.toFixed(2), +beforeVy.toFixed(2), +beforeVz.toFixed(2)],
+        after: launch ? [0, up, 0] : [+beforeVx.toFixed(2), +beforeVy.toFixed(2), +beforeVz.toFixed(2)],
+        activeAfter: !!(p && state.active.has(p.index)),
+        toggleTo: res ? !!res.active : null,
+        x: +g.x.toFixed(1), z: +g.z.toFixed(1),
+      });
+    }
+    state.padGoatTouch[i] = ov;
+    for (let pi = 0; pi < physicsProps.length; pi++) {
+      const prop = physicsProps[pi];
+      if (!prop.padTouch || prop.padTouch.length !== list.length) { prop.padTouch = new Uint8Array(list.length); prop.padTouchedEver = false; }
+      // Authored desk props sit far outside the pad grid; skip all 64 trigger
+      // tests with one AABB check until a prop actually approaches the board.
+      if (pb && (prop.x + prop.r < pb.minX || prop.x - prop.r > pb.maxX ||
+                 prop.z + prop.r < pb.minZ || prop.z - prop.r > pb.maxZ)) {
+        if (prop.padTouchedEver) { prop.padTouch.fill(0); prop.padTouchedEver = false; }
+        continue;
+      }
+      const po = propPadOverlapFor(prop, t) ? 1 : 0;
+      if (po) prop.padTouchedEver = true;
+      if (po && !prop.padTouch[i]) {
+        const up = t.up || state.padBounceUp;
+        const before = [prop.vx || 0, prop.vy || 0, prop.vz || 0];
+        // A prop launches only when falling/landing into the volume; sliding
+        // or resting across it toggles the pad without a launch.
+        const launch = (prop.vy || 0) < -1;
+        if (launch) {
+          prop.vx = 0; prop.vz = 0; prop.vy = up; prop.awake = true;
+        }
+        const p = padList[i];
+        const res = p ? togglePad(p, 'step') : null;
+        if (launch) state.padBounceCount++;
+        pushPadBounceEvent({
+          t: +now.toFixed(1), type: launch ? 'pad-bounce' : 'pad-touch', launched: launch,
+          actor: 'prop:' + prop.sourceExport,
+          pad: p ? p.gridKey : null, key: p ? p.audioKey : null, gu: p ? p.gu : -1, gv: p ? p.gv : -1,
+          up, before: [+before[0].toFixed(2), +before[1].toFixed(2), +before[2].toFixed(2)],
+          after: launch ? [0, up, 0] : [+before[0].toFixed(2), +before[1].toFixed(2), +before[2].toFixed(2)],
+          activeAfter: !!(p && state.active.has(p.index)),
+          toggleTo: res ? !!res.active : null,
+          x: +prop.x.toFixed(1), z: +prop.z.toFixed(1),
+        });
+      }
+      prop.padTouch[i] = po;
+    }
+  }
+}
 function meshBBox(mesh) {
   const p = mesh.posData;
   let mnx = 1e9, mny = 1e9, mnz = 1e9, mxx = -1e9, mxy = -1e9, mxz = -1e9;
@@ -2912,7 +3209,7 @@ const WALLRUN = {
   minNormalZ: -0.1, maxNormalZ: 0.8,
   minWallRunZ: -100, maxWallRunDot: 0.25, thresholdWallRunDot: 0,
   runSpeed: 750, wallRunZ: 300, wallRunBoostZ: 200, wallJumpZ: 1000,
-  maxTime: 1.0, minApproach: 90, cooldown: 0.12,
+  maxTime: 2.5, minApproach: 90, cooldown: 0.12,
 };
 // Mined from the shipped script text (GoatGame/Content/Script/GoatGame.u):
 // GGPlayerControllerGame.UpdateRotation turns the pawn with
@@ -3000,10 +3297,84 @@ function setGoatClip(g, clip, now) {
   }
   g.clip = clip;
 }
+// Wall-run orientation : the previous render
+// only applied a small logarithmic roll/pitch on top of upright yaw, so the
+// goat never rotated onto the wall face. Build an explicit orthonormal body
+// basis instead: body-up aligns with the contact wall normal (away from the
+// wall), body-forward follows travel projected onto the wall plane (horizontal
+// tangent along the wall + vertical climb), body-right = forward x up. Blend
+// in/out smoothly so enter, top-out, wall-jump, landing and ragdoll cleanup
+// do not snap; ragdoll clears the wall basis immediately.
+function updateWallRunBasis(g, dt) {
+  const wb = g.wallBasis;
+  if (!wb) return;
+  if (state.ragdoll) {
+    wb.blend = 0;
+  } else if (g.wallRun) {
+    let nx = g.wrNx || 0, nz = g.wrNz || 0;
+    const nl = Math.hypot(nx, nz);
+    if (nl > 1e-5) { nx /= nl; nz /= nl; } else { nx = 0; nz = 1; }
+    wb.tux = nx; wb.tuy = 0; wb.tuz = nz;
+    const tx = -nz, tz = nx;
+    const vt = (g.vx || 0) * tx + (g.vz || 0) * tz;
+    let fx = tx * vt, fy = g.vy || 0, fz = tz * vt;
+    let fl = Math.hypot(fx, fy, fz);
+    if (fl < 1) {
+      // Degenerate horizontal motion: face up the wall or keep current yaw
+      // projected along the wall tangent, never leaving the wall plane.
+      if (Math.abs(fy) > 1) { fx = 0; fz = 0; fy = fy >= 0 ? 1 : -1; fl = 1; }
+      else {
+        const gy = Math.sin(g.yaw), gz = Math.cos(g.yaw);
+        const sgn = (gy * tx + gz * tz) >= 0 ? 1 : -1;
+        fx = tx * sgn; fy = 0; fz = tz * sgn; fl = 1;
+      }
+    }
+    fx /= fl; fy /= fl; fz /= fl;
+    const d = fx * nx + fz * nz;
+    fx -= nx * d; fz -= nz * d;
+    const fl2 = Math.hypot(fx, fy, fz) || 1;
+    wb.tfx = fx / fl2; wb.tfy = fy / fl2; wb.tfz = fz / fl2;
+    wb.blend = Math.min(1, wb.blend + dt * 16);
+  } else {
+    wb.blend = Math.max(0, wb.blend - dt * 12);
+  }
+  const w = wb.blend;
+  if (w <= 0) {
+    const f0x = Math.sin(g.yaw), f0z = Math.cos(g.yaw);
+    wb.ux = 0; wb.uy = 1; wb.uz = 0;
+    wb.fx = f0x; wb.fy = 0; wb.fz = f0z;
+    wb.rx = -f0z; wb.ry = 0; wb.rz = f0x;
+    return;
+  }
+  // Blend upright orientation (yaw) with wall target, then re-orthonormalize.
+  let ux = wb.tux * w, uy = 1 - w, uz = wb.tuz * w;
+  let ul = Math.hypot(ux, uy, uz) || 1; ux /= ul; uy /= ul; uz /= ul;
+  let fx = Math.sin(g.yaw) * (1 - w) + wb.tfx * w;
+  let fy = wb.tfy * w;
+  let fz = Math.cos(g.yaw) * (1 - w) + wb.tfz * w;
+  let fl = Math.hypot(fx, fy, fz) || 1; fx /= fl; fy /= fl; fz /= fl;
+  const d = fx * ux + fy * uy + fz * uz;
+  fx -= ux * d; fy -= uy * d; fz -= uz * d;
+  fl = Math.hypot(fx, fy, fz) || 1; fx /= fl; fy /= fl; fz /= fl;
+  let rx = fy * uz - fz * uy, ry = fz * ux - fx * uz, rz = fx * uy - fy * ux;
+  const rl = Math.hypot(rx, ry, rz) || 1; rx /= rl; ry /= rl; rz /= rl;
+  wb.ux = ux; wb.uy = uy; wb.uz = uz;
+  wb.fx = fx; wb.fy = fy; wb.fz = fz;
+  wb.rx = rx; wb.ry = ry; wb.rz = rz;
+}
+function resetWallBasis(g) {
+  const wb = g.wallBasis;
+  if (!wb) return;
+  wb.blend = 0;
+  wb.ux = 0; wb.uy = 1; wb.uz = 0;
+  wb.fx = Math.sin(g.yaw || 0); wb.fy = 0; wb.fz = Math.cos(g.yaw || 0);
+  wb.rx = -wb.fz; wb.ry = 0; wb.rz = wb.fx;
+}
 function updateGame(dt) {
   const g = state.goat;
   state.pawnTime += dt;
   state.airRefine.active = false;
+  state.justLandedPadImpact = 0;
   if (state.wallRunCooldown > 0) state.wallRunCooldown = Math.max(0, state.wallRunCooldown - dt);
   let mx = 0, mz = 0;
   let moving = false;
@@ -3214,7 +3585,7 @@ function updateGame(dt) {
       const inputAway = mag > 0 ? (dx * g.wrNx + dz * g.wrNz) > 0.65 : false;
       let exitReason = null;
       if (g.wrTime > WALLRUN.maxTime) exitReason = 'timeout';
-      else if (g.wrLostTime > 0.22) exitReason = 'left-wall';
+      else if (g.wrLostTime > 0.75) exitReason = 'left-wall';
       else if (absH > g.wallTop - 35) exitReason = 'top';
       else if (inputAway) exitReason = 'away';
       if (exitReason) {
@@ -3264,6 +3635,9 @@ function updateGame(dt) {
           const impactVx = g.vx || 0, impactVz = g.vz || 0, impactVy = g.vy;
           const hSpeed = Math.hypot(impactVx, impactVz);
           const impactSpeed = Math.hypot(hSpeed, impactVy);
+          // Landing contact on a pad: updatePadTriggers consumes this downward
+          // impact speed for the trampoline launch (walking never launches).
+          state.justLandedPadImpact = impactVy;
           const fwdX = Math.sin(g.yaw), fwdZ = Math.cos(g.yaw);
           const viewX = Math.sin(state.camYaw), viewZ = Math.cos(state.camYaw);
           const facingDot = fwdX * viewX + fwdZ * viewZ;
@@ -3394,11 +3768,15 @@ function updateGame(dt) {
   } else {
     g.speed = moveSpeed;
   }
+  updateWallRunBasis(g, dt);
   updatePhysics(dt);
-  // Pad activation: entering a pad toggles it (radio column); don't re-toggle while standing on it.
+  // Cooked pad TriggerVolumes: entering a pad fires SeqAct_SetVelocity (+2200
+  // Z, absolute vector) on the touching actor/rigid body and toggles the pad
+  // selection (Kismet ToggleHidden + radio column cN update). Re-arms when the
+  // actor leaves the box, so landing back on a pad bounces again.
+  updatePadTriggers();
   const pad = findPadAt(g.x, g.z);
   g.onPad = pad ? pad.gridKey : null;
-  if (pad && pad.index !== state.lastStepPad && moving) togglePad(pad, 'step');
   state.lastStepPad = pad ? pad.index : -1;
   // Visual thermos clock: exact authored SeqVar_Float_1 interval 0.8700000047683716 s.
   // Step k (0..7) lights thermos column k; the 8-step cycle repeats.
@@ -4506,19 +4884,23 @@ function renderFrame(dt) {
   // Authentic goat mesh: GPU-skinned UE3 rig with Idle/Run/Sprint gait (fallback: static mesh)
   if (goatRig || goatModel) {
     mat4Translate(g.x, groundY + g.y + 48.5, g.z, _gTrans);
-    mat4RotateY(g.yaw + Math.PI, _gRot);
     if (state.ragdoll) {
+      // Ragdoll uses upright yaw plus its own roll/pitch and never inherits a
+      // stale wall-attached basis.
+      mat4RotateY(g.yaw + Math.PI, _gRot);
       mat4RotateZ(g.roll || 0, _gR2);
       mat4Multiply(_gRot, _gR2, _gModel);
       mat4RotateX(g.pitch || 0, _gR3);
       mat4Multiply(_gModel, _gR3, _gRot);
-    } else if (g.wallRun) {
-      // AnimNodeAimOffset WallRunLeanNode approximation: roll with Aim.X
-      // (wallLeftDot) and pitch forward with Aim.Y (clamped >= 0).
-      mat4RotateZ((g.wrLean || 0) * 0.6, _gR2);
-      mat4Multiply(_gRot, _gR2, _gModel);
-      mat4RotateX(-(g.wrAimY || 0) * 0.35, _gR3);
-      mat4Multiply(_gModel, _gR3, _gRot);
+    } else {
+      // Explicit body basis from updateWallRunBasis (upright when not on a
+      // wall, smoothly wall-attached while wall-running). Column-major columns
+      // are [right, up, -forward] because the extracted mesh faces local -Z.
+      const wb = g.wallBasis;
+      _gRot[0] = wb.rx; _gRot[1] = wb.ry; _gRot[2] = wb.rz; _gRot[3] = 0;
+      _gRot[4] = wb.ux; _gRot[5] = wb.uy; _gRot[6] = wb.uz; _gRot[7] = 0;
+      _gRot[8] = -wb.fx; _gRot[9] = -wb.fy; _gRot[10] = -wb.fz; _gRot[11] = 0;
+      _gRot[12] = 0; _gRot[13] = 0; _gRot[14] = 0; _gRot[15] = 1;
     }
     mat4Scale(1.05, 1.05, 1.05, _gScale);
     mat4Multiply(_gRot, _gScale, _gModel);
@@ -4600,6 +4982,9 @@ function animate(now) {
     state.ready = true;
     state.readyAt = performance.now();
     loadingEl.hidden = true;
+    // Warm the authentic pad bank after the first playable frame (never on the
+    // cold-load critical path). Decodes can run without a live AudioContext.
+    startAudioPrefetch();
   }
   requestAnimationFrame(animate);
 }
@@ -4609,7 +4994,7 @@ async function init() {
   state.loadTimings = _lt;
   let _t = performance.now();
   const _initStart = _t;
-  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta, skyAb] = await Promise.all([
+  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta, skyAb, padTriggerData] = await Promise.all([
     fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
     fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
     fetch('assets/goat_rig.json').then(r => { if (!r.ok) throw new Error('goat_rig.json ' + r.status); return r.json(); }),
@@ -4618,6 +5003,7 @@ async function init() {
     fetch('assets/authentic_props.json').then(r => { if (!r.ok) throw new Error('authentic_props.json ' + r.status); return r.json(); }),
     fetch('assets/audio_meta.json').then(r => { if (!r.ok) throw new Error('audio_meta.json ' + r.status); return r.json(); }),
     fetch('assets/sky.bin').then(r => { if (!r.ok) throw new Error('sky.bin ' + r.status); return r.arrayBuffer(); }),
+    fetch('assets/pad_triggers.json').then(r => { if (!r.ok) throw new Error('pad_triggers.json ' + r.status); return r.json(); }),
   ]);
   _lt.fetchWaitMs = +(performance.now() - _t).toFixed(1);
   state.audio.meta = audioMeta;
@@ -4696,6 +5082,7 @@ async function init() {
   _lt.meshRefsMs = +(performance.now() - _t).toFixed(1);
   _t = performance.now();
   buildPadBatches();
+  buildPadTriggers(padTriggerData);
   _lt.padBatchesMs = +(performance.now() - _t).toFixed(1);
   _t = performance.now();
   setupMeshesInstancing();
@@ -4759,7 +5146,7 @@ async function init() {
   // ready (no fetch/decode race, pending-decode gap, or filler tone).
   for (const idx of state.active) {
     const p = padList[idx];
-    if (p) loadPadBuffer(p);
+    if (p) loadPadBuffer(p, true);
   }
   const q = new URLSearchParams(location.search);
   if (q.has('yaw')) state.camYaw = parseFloat(q.get('yaw')) * Math.PI / 180;
@@ -4769,6 +5156,7 @@ async function init() {
   _t = performance.now();
   buildRagdoll(ragdollData);
   _lt.ragdollMs = +(performance.now() - _t).toFixed(1);
+  syncPadTouchState();
   _t = performance.now();
   setupTriggerKeys();
   computeViews();
@@ -4899,12 +5287,14 @@ async function init() {
     g.x = x; g.z = z; g.y = 0; g.vx = 0; g.vz = 0; g.vy = 0; g.grounded = false; g.clip = 'Idle'; g.speed = 0;
     state.fallState = 'none'; state.fallAirElapsed = 0; state.landRemain = 0;
     g.wallRun = false; g.wrTime = 0; g.readyToWallRun = true; state.wallRunCooldown = 0; state.wallContact = null;
+    resetWallBasis(g);
     if (state.ragdollCtl) state.ragdollCtl.abort();
     state.ragdoll = false; state.ragdollAccum = 0;
     const sup = querySupport(x, z, maxTop);
     state.supportTop = sup !== null ? sup : state.supportTop;
     state.groundY = state.supportTop + state.groundSupportOff;
     g.y = 0; g.grounded = true;
+    syncPadTouchState();
     state.collisionHits = 0;
     return { x, z, supportTop: state.supportTop };
   };
@@ -4923,6 +5313,25 @@ async function init() {
     };
   window.__padCatalog = () => padList.map(p => ({ index: p.index, cat: p.cat, audioKey: p.audioKey, gu: p.gu, gv: p.gv }));
   window.__togglePad = (idx) => triggerPadByIndex(idx, 'eval');
+  window.__padBounceInfo = () => ({
+    source: 'Level_MMO_Launchpad.goat Kismet SeqEvent_Touch -> SeqAct_SetVelocity (interactions.json; magnitude 2200 +Z absolute) + BuildBlock_01 pad keycap trigger boxes',
+    triggers: state.padTriggers ? state.padTriggers.filter(Boolean).length : 0,
+    velocityUE: [0, 0, state.padBounceUp],
+    bounceCount: state.padBounceCount,
+    touched: state.padTriggers ? Array.from(state.padGoatTouch).filter(Boolean).length : 0,
+    events: state.padBounceEvents.slice(-24),
+    justLandedImpact: state.justLandedPadImpact || 0,
+    launchCondition: 'GGTrampolineVolume falling/landing contact only (airborne descending overlap or downward landing impact); walking overlap toggles selection without SetVelocity',
+    active: state.active ? Array.from(state.active).map(i => padList[i] ? padList[i].gridKey : String(i)) : [],
+  });
+  window.__testPropOnPad = (propIndex, padIndex) => {
+    const p = physicsProps[propIndex], pad = padList[padIndex];
+    if (!p || !pad) return null;
+    p.x = pad.x; p.z = pad.z; p.y = 40; p.restY = 20;
+    p.vx = 0; p.vy = 0; p.vz = 0; p.awake = true;
+    if (p.padTouch) p.padTouch.fill(0);
+    return { sourceExport: p.sourceExport, x: p.x, y: p.y, z: p.z, r: p.r, pad: pad.gridKey };
+  };
   window.__resetSpawn = (keepActive) => {
     state.goat.x = state.spawnX; state.goat.z = state.spawnZ; state.goat.y = 0; state.goat.vx = 0; state.goat.vz = 0; state.goat.vy = 0;
     state.supportTop = querySupport(state.goat.x, state.goat.z, 200) ?? state.supportTop;
@@ -4931,6 +5340,8 @@ async function init() {
     if (state.ragdollCtl) state.ragdollCtl.abort();
     state.ragdoll = false; state.ragdollStart = null; state.ragdollAccum = 0;
     state.goat.wallRun = false; state.goat.wrTime = 0; state.goat.readyToWallRun = true; state.wallRunCooldown = 0; state.wallContact = null;
+    state.goat.yaw = state.camYaw;
+    resetWallBasis(state.goat);
     state.goat.roll = 0; state.goat.pitch = 0; state.goat.spinX = 0; state.goat.spinZ = 0;
     state.triedPerfectLanding = false; state.triedJumpTime = -100;
     state.lastLanding = null;
@@ -4946,6 +5357,7 @@ async function init() {
     state.active.clear();
     const sp = padGridKey.get('2,6');
     if (sp) state.active.add(sp.index);
+    syncPadTouchState();
     updateLitInstances();
     setView('spawn');
   };
@@ -5004,10 +5416,22 @@ async function init() {
       glassHidden: !!state.glassHidden,
     };
   };
-  window.__wallRunInfo = () => ({
+  window.__wallRunInfo = () => {
+    const g = state.goat, wb = g.wallBasis || { blend: 0, ux: 0, uy: 1, uz: 0, fx: 0, fy: 0, fz: 1, rx: -1, ry: 0, rz: 0 };
+    const nx = g.wrNx || 0, nz = g.wrNz || 0;
+    const nl = Math.hypot(nx, nz) || 1;
+    const dotUpNormal = (wb.ux * nx + wb.uz * nz) / nl;
+    return {
     active: !!state.goat.wallRun, ready: !!state.goat.readyToWallRun,
     time: +(state.goat.wrTime || 0).toFixed(4),
     normal: [state.goat.wrNx || 0, state.goat.wrNz || 0].map(v => +v.toFixed(4)),
+    blend: +(wb.blend || 0).toFixed(4),
+    bodyUp: [wb.ux, wb.uy, wb.uz].map(v => +v.toFixed(4)),
+    bodyForward: [wb.fx, wb.fy, wb.fz].map(v => +v.toFixed(4)),
+    bodyRight: [wb.rx, wb.ry, wb.rz].map(v => +v.toFixed(4)),
+    dotUpNormal: +dotUpNormal.toFixed(4),
+    bodyUpY: +wb.uy.toFixed(4),
+    orthoErr: +(Math.abs(wb.fx * wb.ux + wb.fy * wb.uy + wb.fz * wb.uz) + Math.abs(wb.rx * wb.ux + wb.ry * wb.uy + wb.rz * wb.uz)).toFixed(4),
     wallTop: +(state.goat.wallTop || 0).toFixed(1),
     aim: [+(state.goat.wrAimX || 0).toFixed(4), +(state.goat.wrAimY || 0).toFixed(4)],
     lean: +(state.goat.wrLean || 0).toFixed(4),
@@ -5019,7 +5443,8 @@ async function init() {
     events: state.wallRunEvents.slice(-16),
     jumps: state.wallRunJumps,
     constants: { ...WALLRUN },
-  });
+    };
+  };
   window.__parityInfo = () => ({
     padCount: padList.length,
     uniquePadTextures: state.padTexturesUnique || 0,
