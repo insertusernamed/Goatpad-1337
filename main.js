@@ -8,6 +8,56 @@ const gl = canvas.getContext('webgl2', {
   powerPreference: 'high-performance', preserveDrawingBuffer: false,
 });
 if (!gl) { loadingEl.textContent = 'WebGL2 is required'; throw new Error('no webgl2'); }
+// Lightweight startup/hitch diagnostics: phase marks, >50 ms presented-frame
+// gaps, longtask entries (where supported), and slow audio decodes. Bounded
+// ring buffers; zero allocation on normal frames. Dump with ?diag=1 or
+// window.__hitchDump(). Used to diagnose Firefox/Mac stalls without a profiler.
+const HITCH = window.__hitchLog = { t0: performance.now(), marks: [], gaps: [], longtasks: [], decodes: [], uploads: [], longtaskObserver: false };
+function hitchMark(name, extra) {
+  if (HITCH.marks.length >= 400) return;
+  const e = { t: +(performance.now() - HITCH.t0).toFixed(1), name };
+  if (extra) Object.assign(e, extra);
+  HITCH.marks.push(e);
+}
+function hitchLastMark() {
+  return HITCH.marks.length ? HITCH.marks[HITCH.marks.length - 1].name : 'boot';
+}
+// Early boot watchdog: capture presented-frame gaps before animate() exists
+// (scene fetch/parse/shader/texture uploads all happen before the first app
+// frame), so a load-phase stall on a slower Mac is attributed instead of
+// disappearing between module eval and state.ready. Stops at first playable frame.
+(function earlyHitchWatch() {
+  let prev = 0;
+  const watch = (t) => {
+    if (prev) {
+      const dt = t - prev;
+      if (dt > 50 && HITCH.gaps.length < 200) {
+        HITCH.gaps.push({ t: +(performance.now() - HITCH.t0).toFixed(1), dt: +dt.toFixed(1), phase: 'boot', frames: 0, lastMark: hitchLastMark() });
+      }
+    }
+    prev = t;
+    if (!(window.__launchpad && window.__launchpad.ready)) requestAnimationFrame(watch);
+  };
+  requestAnimationFrame(watch);
+})();
+try {
+  const po = new PerformanceObserver(list => {
+    for (const e of list.getEntries()) {
+      if (HITCH.longtasks.length < 200) HITCH.longtasks.push({ t: +(e.startTime - HITCH.t0).toFixed(1), dur: +e.duration.toFixed(1), name: e.name });
+    }
+  });
+  po.observe({ entryTypes: ['longtask'] });
+  HITCH.longtaskObserver = true;
+} catch (e) {}
+window.__hitchDump = () => JSON.stringify({
+  t0: HITCH.t0, marks: HITCH.marks, gaps: HITCH.gaps, longtasks: HITCH.longtasks,
+  decodes: HITCH.decodes,
+  slowUploads: HITCH.uploads.slice().sort((a, b) => (b.uploadMs + b.decodeMs) - (a.uploadMs + a.decodeMs)).slice(0, 12),
+  loadTimings: state.loadTimings, readyAt: state.readyAt,
+  longtaskObserver: HITCH.longtaskObserver,
+  renderer: state.renderer || null,
+  audioCache: { resident: state.audio.buffers.size, cap: AUDIO_CACHE_MAX, prefetchMax: AUDIO_PREFETCH_MAX, evictions: state.audio.cacheEvictions || 0, blobsCached: state.audio.blobs ? state.audio.blobs.size : 0, blobBytes: state.audio.blobBytes || 0, blobHits: state.audio.blobHits || 0, blobFetches: state.audio.blobFetches ? state.audio.blobFetches.size : 0, decodeActive: state.audio.decodeActive || 0, decodeQueue: state.audio.decodeQueue ? state.audio.decodeQueue.length : 0, decodeStats: state.audio.decodeStats || null },
+});
 const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic') || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
 const maxAniso = anisoExt ? Math.min(16, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) : 0;
 
@@ -129,18 +179,46 @@ function mat4InvOrtho(m, out) {
 }
 
 // ---------- shader programs ----------
+// Compile/link all programs without synchronously blocking on completion.
+// With KHR_parallel_shader_compile the driver compiles on its own threads while
+// init fetches/parses assets and decodes textures; finishPrograms() awaits
+// COMPLETION_STATUS_KHR before uniforms are queried or the first frame draws.
+const _parCompileExt = gl.getExtension('KHR_parallel_shader_compile');
+const _pendingPrograms = [];
 function makeProgram(vsSrc, fsSrc, name) {
   const compile = (type, src) => {
     const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(name + ' shader: ' + gl.getShaderInfoLog(s));
     return s;
   };
+  const vs = compile(gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
   const p = gl.createProgram();
-  gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
-  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.attachShader(p, vs);
+  gl.attachShader(p, fs);
   gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(name + ' link: ' + gl.getProgramInfoLog(p));
+  if (!_parCompileExt) {
+    if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) throw new Error(name + ' shader: ' + gl.getShaderInfoLog(vs));
+    if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) throw new Error(name + ' shader: ' + gl.getShaderInfoLog(fs));
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(name + ' link: ' + gl.getProgramInfoLog(p));
+    try { gl.deleteShader(vs); gl.deleteShader(fs); } catch (e) {}
+  } else {
+    _pendingPrograms.push({ p, vs, fs, name });
+  }
   return p;
+}
+async function finishPrograms() {
+  for (const { p, vs, fs, name } of _pendingPrograms) {
+    if (_parCompileExt) {
+      while (!gl.getProgramParameter(p, _parCompileExt.COMPLETION_STATUS_KHR)) {
+        await new Promise(r => setTimeout(r, 1));
+      }
+      if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) throw new Error(name + ' shader: ' + gl.getShaderInfoLog(vs));
+      if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) throw new Error(name + ' shader: ' + gl.getShaderInfoLog(fs));
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(name + ' link: ' + gl.getProgramInfoLog(p));
+      try { gl.deleteShader(vs); gl.deleteShader(fs); } catch (e) {}
+    }
+  }
+  _pendingPrograms.length = 0;
 }
 
 const basicVS = `#version 300 es
@@ -743,6 +821,29 @@ void main() {
   outColor = vec4(color, 1.0);
 }`;
 
+// Start critical asset transfers before the synchronous shader compile so
+// network latency overlaps GL program compilation (textures stay behind core
+// assets to avoid HTTP/1.1 connection contention delaying scene.bin).
+const _coreFetch = {
+  scene: fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
+  dancer: fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
+  goatRig: fetch('assets/goat_rig.json').then(r => { if (!r.ok) throw new Error('goat_rig.json ' + r.status); return r.json(); }),
+  collision: fetch('assets/collision.bin').then(r => { if (!r.ok) throw new Error('collision.bin ' + r.status); return r.arrayBuffer(); }),
+  ragdoll: fetch('assets/goat_ragdoll.json').then(r => { if (!r.ok) throw new Error('goat_ragdoll.json ' + r.status); return r.json(); }),
+  props: fetch('assets/authentic_props.json').then(r => { if (!r.ok) throw new Error('authentic_props.json ' + r.status); return r.json(); }),
+  audioMeta: fetch('assets/audio_meta.json').then(r => { if (!r.ok) throw new Error('audio_meta.json ' + r.status); return r.json(); }),
+  sky: fetch('assets/sky.bin').then(r => { if (!r.ok) throw new Error('sky.bin ' + r.status); return r.arrayBuffer(); }),
+  padTriggers: fetch('assets/pad_triggers.json').then(r => { if (!r.ok) throw new Error('pad_triggers.json ' + r.status); return r.json(); }),
+};
+const _texBlobP = new Map();
+function prefetchTextureBlob(url) {
+  let p = _texBlobP.get(url);
+  if (!p) {
+    p = fetch(url).then(r => { if (!r.ok) throw new Error(url + ' ' + r.status); return r.blob(); });
+    _texBlobP.set(url, p);
+  }
+  return p;
+}
 const _shaderT0 = performance.now();
 const basicProg = makeProgram(basicVS, basicFS, 'basic');
 const skyProg = makeProgram(skyVS, skyFS, 'sky');
@@ -750,8 +851,11 @@ const padProg = makeProgram(padVS, padFS, 'pad');
 const _dqp = new URLSearchParams(location.search).get('dq') || '';
 const dancerProg = makeProgram(_dqp.includes('noskin') ? dancerVS.replace('vec4 lp = S * vec4(aPos, 1.0);', 'vec4 lp = vec4(aPos, 1.0);') : dancerVS, dancerFS, 'dancer');
 const goatProg = makeProgram(goatVS, goatFS, 'goat');
-const _shaderCompileMs = performance.now() - _shaderT0;
-const U = {
+let _shaderSyncMs = performance.now() - _shaderT0;
+let _shaderCompileMs = 0;
+let U = null;
+function initUniforms() {
+U = {
   basic: {
     vp: gl.getUniformLocation(basicProg, 'uVP'), model: gl.getUniformLocation(basicProg, 'uModel'),
     color: gl.getUniformLocation(basicProg, 'uColor'), tex: gl.getUniformLocation(basicProg, 'uTex'),
@@ -839,19 +943,30 @@ const U = {
     camPos: gl.getUniformLocation(goatProg, 'uCamPos'),
   },
 };
+}
 
 // ---------- asset loading ----------
-async function loadTexture(url, fallback = [128, 128, 128, 255], q = 0.5, flip = true, mip = true) {
+async function loadTexture(url, fallback = [128, 128, 128, 255], q = 0.5, flip = true, mip = true, rgb = false) {
   const tex = gl.createTexture();
+  const _t0 = performance.now();
+  let _w = 0, _h = 0, _fetchMs = 0, _decodeMs = 0, _uploadMs = 0;
   try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(url + ' ' + res.status);
     // Do not premultiply alpha: some authentic UE3 diffuse maps (e.g. BeachBall)
     // carry an alpha channel unrelated to opacity; premultiplication would zero RGB.
-    const bmp = await createImageBitmap(await res.blob(), { premultiplyAlpha: 'none' });
+    const _blob = await prefetchTextureBlob(url);
+    _fetchMs = performance.now() - _t0;
+    const _td0 = performance.now();
+    const bmp = await createImageBitmap(_blob, { premultiplyAlpha: 'none' });
+    _decodeMs = performance.now() - _td0;
+    _w = bmp.width; _h = bmp.height;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+    const _u0 = performance.now();
+    // Opaque data maps (lightmaps, cubemap faces, sky) carry no alpha: upload as
+    // RGB8 (3 B/px instead of 4) to cut GPU upload bytes and texture memory by
+    // 25% on large lightmap/cubemap sheets, helping low-end/Firefox startup.
+    if (rgb) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, gl.RGB, gl.UNSIGNED_BYTE, bmp);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
     if (mip) {
       gl.generateMipmap(gl.TEXTURE_2D);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
@@ -864,12 +979,18 @@ async function loadTexture(url, fallback = [128, 128, 128, 255], q = 0.5, flip =
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     }
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    _uploadMs = performance.now() - _u0;
     bmp.close?.();
   } catch (e) {
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(fallback));
     console.warn('texture fallback', url, e);
+  }
+  if (HITCH.uploads.length < 400) {
+    HITCH.uploads.push({ url: url.replace(/^assets\//, ''), w: _w, h: _h, rgb,
+      fetchMs: +_fetchMs.toFixed(1), decodeMs: +_decodeMs.toFixed(1), uploadMs: +_uploadMs.toFixed(1),
+      ms: +(performance.now() - _t0).toFixed(1) });
   }
   return tex;
 }
@@ -996,7 +1117,7 @@ const state = {
   hfov: 70 * Math.PI / 180,
   aspect: 1280 / 720,
   vfov: 2 * Math.atan(Math.tan(35 * Math.PI / 180) * 720 / 1280),
-  audio: { ctx: null, master: null, buffers: new Map(), loading: new Set(), pending: new Map(), decodeQueue: [], decodeActive: 0, priorityKeys: new Set(), decodeStats: { count: 0, totalMs: 0, maxMs: 0 }, voices: 0, scheduled: 0, unlocked: false, meta: null, colEnd: [], colSource: [], colKey: [] },
+  audio: { ctx: null, master: null, buffers: new Map(), blobs: new Map(), blobFetches: new Map(), blobBytes: 0, blobHits: 0, loading: new Set(), pending: new Map(), decodeQueue: [], decodeActive: 0, priorityKeys: new Set(), decodeStats: { count: 0, totalMs: 0, maxMs: 0, lastMs: 0 }, voices: 0, scheduled: 0, unlocked: false, meta: null, colEnd: [], colSource: [], colKey: [] },
   renderer: '',
   audioRms: {},
   physicsBodies: 4,
@@ -1190,175 +1311,66 @@ function growU32(a, need) {
 }
 // Merge all placed world actors into per-material buckets (pos/nrm/uv transformed
 // into world space) so the HD 530 draws the whole room in ~43 calls instead of 249.
-function buildStaticDraws(scene) {
-  staticDraws = [];
-  ledOverlayDraws = [];
-  const LED_Z = [19214.7, 18578.8, 17931.0, 17292.6, 16654.2, 16015.9, 15372.8, 14729.7];
-  const texByName = textures.byName || {};
-  const buckets = new Map();
-  const lodGroups = new Map();
-  // Work list: each actor plus, when authored, its cooked LOD1 variant draw.
-  // LOD selection follows UE3 CULL_DISTANCE_TO_BOUNDS (ue3-lod.js).
-  const work = [];
-  for (let actorIdx = 0; actorIdx < scene.header.actors.length; actorIdx++) {
-    const a = scene.header.actors[actorIdx];
-    if (a.mesh === 'CasualMan_01_Skeletal') continue;
-    if (state.authenticPropActorIdx && state.authenticPropActorIdx.has(actorIdx)) continue;
-    if (!scene.meshes[a.mesh]) continue;
-    work.push({ a, actorIdx, owner: a.lod ? actorIdx : -1, level: 0 });
-    if (a.lod && scene.meshes[a.lod.mesh]) work.push({ a, actorIdx, owner: actorIdx, level: 1 });
-  }
-  const readVlm = (meta) => {
-    if (!meta || !meta.vlm || !scene.buf) return null;
-    const bytes = new Uint8Array(scene.buf, scene.base + meta.vlm.off, meta.vlm.count * 7);
-    return { A: bytes.subarray(0, meta.vlm.count * 3), B: bytes.subarray(meta.vlm.count * 3, meta.vlm.count * 6), S: bytes.subarray(meta.vlm.count * 6, meta.vlm.count * 7), count: meta.vlm.count };
-  };
-  for (const item of work) {
-    const a = item.a;
-    const actorIdx = item.actorIdx;
-    const level = item.level;
-    const meshName = level === 1 ? a.lod.mesh : a.mesh;
-    const mesh = scene.meshes[meshName];
-    if (!mesh) continue;
-    const vlmData = readVlm(level === 1 ? (a.lod ? a.lod : null) : a);
-    const M = a.model;
-    const mDet = M[0]*(M[5]*M[10]-M[6]*M[9]) - M[4]*(M[1]*M[10]-M[2]*M[9]) + M[8]*(M[1]*M[6]-M[2]*M[5]);
-    const mDetSign = mDet < 0 ? -1 : 1;
-    for (let si = 0; si < mesh.subs.length; si++) {
-      const sm = mesh.subs[si];
-      const m = (a.mats && (a.mats[sm.mat] || a.mats[0])) || {};
-      let color = m.color ? [m.color[0], m.color[1], m.color[2]] : (m.tex ? [1, 1, 1] : [0.7, 0.7, 0.7]);
-      // The left speaker cabinet reads as lit grey in the authentic reference (UE lightmaps);
-      // the extracted material colour was the unlit 0.1 base.
-      if (a.mesh === 'Speakers_01') color = [color[0] * 1.0, color[1] * 1.0, color[2] * 1.0];
-      // The 8 header indicators along the GoatPad edge are Thermos_02 actors in the
-      // cooked map: 7 Bass base actors (baked lightmap) plus 8 BassLit overlay actors
-      // (no lightmap, revealed in sequence by the 0.87 s SeqAct_Delay chain: overlay
-      // order descending world z = gridV columns 0..7).
-      let ledOverlayCol = -1;
-      if (a.mesh === 'Thermos_02' && Math.abs(M[12] - 10452.5) < 30) {
-        const lz = M[14];
-        const overlay = !(a.lm || a.subLm);
-        color = overlay ? [12.8, 24.9, 4.1] : [1.12, 2.6, 0.68];
-        if (overlay) {
-          let best = 1e9;
-          for (let ci = 0; ci < LED_Z.length; ci++) {
-            const d = Math.abs(lz - LED_Z[ci]);
-            if (d < best) { best = d; ledOverlayCol = ci; }
-          }
-        }
+let staticBuckets = null;
+function matchAuthenticPropActors(defs) {
+  const set = new Set();
+  for (const d of defs || []) {
+    if (!d || !d.mesh || !d.model || !scene.meshes[d.mesh]) continue;
+    for (let ai = 0; ai < scene.header.actors.length; ai++) {
+      const ha = scene.header.actors[ai];
+      if (ha.mesh !== d.mesh) continue;
+      let same = true;
+      for (let k = 0; k < 16; k++) {
+        if (Math.abs(ha.model[k] - d.model[k]) > 1e-3) { same = false; break; }
       }
-      // GoatPad_Base rim/side walls (material 5) are lit warm-silver plastic around the
-      // board edge in the real game; the extracted material slot stores only a black base colour.
-      if (a.mesh === 'GoatPad_Base' && sm.mat === 5) color = [0.62, 0.60, 0.58];
-      const uvScale = m.uvs || [1, 1];
-      const specColor = m.sc ? [m.sc[0], m.sc[1], m.sc[2]] : [0, 0, 0];
-      const specPow = m.sp !== undefined ? m.sp : 15.0;
-      const emissive = m.em ? [m.em[0], m.em[1], m.em[2]] : [0, 0, 0];
-      const normalTex = m.ntex ? (texByName[m.ntex] || null) : null;
-      const detailTex = m.dtex ? (texByName[m.dtex] || null) : null;
-      const normalScale = m.nuv || [1, 1];
-      const detailScale = m.duv || [3, 3];
-      const additive = m.blend === 'BLEND_Additive';
-      const masked = m.blend === 'BLEND_Masked' && ['beech_03','beech_01_beech_a','Bush_01','Bush_02','Grass_02'].includes(a.mesh);
-      // Authentic UE3 BLEND_Translucent (house window + Hotel_Glass_APEX panes):
-      // opacity from the mined material (0.25), emissive reflectionCube atlas when authored.
-      const translucent = m.blend === 'BLEND_Translucent';
-      const opacity = translucent ? (m.opacity !== undefined ? m.opacity : 1.0) : 1.0;
-      const reflName = translucent && m.refl ? m.refl : null;
-      const reflScale = reflName ? (m.rs || [0.5, 0.5, 0.5]) : [0, 0, 0];
-      const shade = translucent ? 0.0 : 1.0;
-      const env = (a.src !== undefined && scene.header.env) ? (scene.header.env[String(a.src)] || null) : null;
-      const authSun = (env && !additive && !translucent) ? 1.0 : 0.0;
-      const envKey = env ? (env.dom + '|' + env.up.join(',') + '|' + env.lo.join(',') + '|' + (env.dir ? env.dir.join(',') : '') + '|' + (env.rad ? env.rad.join(',') : '')) : '';
-      const subLm = level === 1 ? (a.lod.lm || null) : (a.subLm && a.subLm[si] ? a.subLm[si] : a.lm);
-      const atlas = scene.header.lmAtlas;
-      const cell = subLm && atlas ? atlas.cells[subLm.avg] : null;
-      const useLm = !!(cell && shade > 0.5 && !additive);
-      const shName = subLm ? subLm.sh : null;
-      const shCell = shName && atlas ? atlas.cells[shName] : null;
-      const useSh = !!(shCell && shade > 0.5 && !additive && !vlmData);
-      const SW = (atlas && atlas.shadowW) || 1, SH = (atlas && atlas.shadowH) || 1;
-      const sunRel = vlmData ? (a.sunRel !== undefined ? a.sunRel : 1) : (subLm && subLm.sun !== undefined ? subLm.sun : (a.sunRel !== undefined ? a.sunRel : 1));
-      const key = (item.owner >= 0 ? 'lod' + item.owner + '_' + level + '|' : '') + (vlmData ? 'vlm|' : '') + (useSh ? 'sh|' : '') + 'sr' + sunRel + '|' + (translucent ? 'tr' + actorIdx + '|' : '') + (ledOverlayCol >= 0 ? 'ledov' + ledOverlayCol + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + opacity + '|' + (reflName || '') + '|' + specColor.join(',') + '|' + specPow + '|' + emissive.join(',') + '|' + (m.ntex || '') + '|' + (m.dtex || '') + '|' + normalScale.join(',') + '|' + detailScale.join(',') + '|' + authSun + '|' + envKey;
-      let b = buckets.get(key);
-      if (!b) { b = { tex: m.tex ? texByName[m.tex] : null, color, uvScale, additive, masked, translucent, opacity, reflTex: reflName && textures.cube ? (textures.cube[reflName] || null) : null, reflName, reflScale, shade, specColor, specPow, emissive, normalTex, detailTex, normalScale, detailScale, authSun, env, ledOverlayCol, lodOwner: item.owner, lodLevel: level, vlm: !!vlmData, hasShadow: useSh, sunRel, pos: new Float32Array(0), nrm: new Float32Array(0), uv: new Float32Array(0), lmu: new Float32Array(0), ls0: new Float32Array(0), ls1: new Float32Array(0), tan: new Float32Array(0), cell: new Float32Array(0), shu: new Float32Array(0), shcell: new Float32Array(0), idx: new Uint32Array(0), vc: 0, ic: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
-      const pos = mesh.posData, nrm = mesh.nrmData, uv = mesh.uvData, lmuv = mesh.lmUvData || uv, tans = mesh.tanData;
-      const nScale = nrm instanceof Int8Array ? 1 / 127 : 1;
-      const tScale = tans instanceof Int8Array ? 1 / 127 : 1;
-      const vc = mesh.vcount;
-      const base = b.vc;
-      const newV = base + vc, newI = b.ic + sm.count;
-      b.pos = growF32(b.pos, newV * 3); b.nrm = growF32(b.nrm, newV * 3); b.uv = growF32(b.uv, newV * 2);
-      b.lmu = growF32(b.lmu, newV * 2); b.ls0 = growF32(b.ls0, newV * 3); b.ls1 = growF32(b.ls1, newV * 3);
-      b.tan = growF32(b.tan, newV * 4); b.cell = growF32(b.cell, newV * 4);
-      b.shu = growF32(b.shu, newV * 2); b.shcell = growF32(b.shcell, newV * 4);
-      b.idx = growU32(b.idx, newI);
-      const AW = atlas ? atlas.w : 1, AH = atlas ? atlas.h : 1;
-      const csx = subLm ? subLm.cs[0] : 1, csy = subLm ? subLm.cs[1] : 1;
-      const cbx = subLm ? subLm.cb[0] : 0, cby = subLm ? subLm.cb[1] : 0;
-      const s0 = subLm ? subLm.s0 : [0,0,0], s1 = subLm ? subLm.s1 : [0,0,0];
-      for (let i = 0; i < vc; i++) {
-        const vi = base + i, v3 = vi * 3, v2 = vi * 2, v4 = vi * 4;
-        const x = pos[i*3], y = pos[i*3+1], z = pos[i*3+2];
-        const wx = M[0]*x + M[4]*y + M[8]*z + M[12];
-        const wy = M[1]*x + M[5]*y + M[9]*z + M[13];
-        const wz = M[2]*x + M[6]*y + M[10]*z + M[14];
-        b.pos[v3] = wx; b.pos[v3+1] = wy; b.pos[v3+2] = wz;
-        if (b.translucent) { b.cx += wx; b.cy += wy; b.cz += wz; }
-        const nx = nrm[i*3] * nScale, ny = nrm[i*3+1] * nScale, nz = nrm[i*3+2] * nScale;
-        b.nrm[v3] = M[0]*nx + M[4]*ny + M[8]*nz;
-        b.nrm[v3+1] = M[1]*nx + M[5]*ny + M[9]*nz;
-        b.nrm[v3+2] = M[2]*nx + M[6]*ny + M[10]*nz;
-        b.uv[v2] = uv[i*2]; b.uv[v2+1] = uv[i*2+1];
-        const tx = tans[i*4] * tScale, ty = tans[i*4+1] * tScale, tz = tans[i*4+2] * tScale, tw = tans[i*4+3] * tScale * mDetSign;
-        b.tan[v4] = M[0]*tx + M[4]*ty + M[8]*tz;
-        b.tan[v4+1] = M[1]*tx + M[5]*ty + M[9]*tz;
-        b.tan[v4+2] = M[2]*tx + M[6]*ty + M[10]*tz;
-        b.tan[v4+3] = tw;
-        if (vlmData) {
-          b.lmu[v2] = 0; b.lmu[v2+1] = 0;
-          b.ls0[v3] = vlmData.A[i*3] / 255; b.ls0[v3+1] = vlmData.A[i*3+1] / 255; b.ls0[v3+2] = vlmData.A[i*3+2] / 255;
-          b.ls1[v3] = vlmData.B[i*3] / 255; b.ls1[v3+1] = vlmData.B[i*3+1] / 255; b.ls1[v3+2] = vlmData.B[i*3+2] / 255;
-          b.cell[v4] = vlmData.S[i] / 255; b.cell[v4+1] = 0; b.cell[v4+2] = 0; b.cell[v4+3] = 0;
-        } else if (useLm) {
-          const au = lmuv[i*2], av = lmuv[i*2+1];
-          let lx = au * csx + cbx;
-          let ly = csy * (1.0 - av) + cby;
-          lx = lx < 0 ? 0 : (lx > 1 ? 1 : lx);
-          ly = ly < 0 ? 0 : (ly > 1 ? 1 : ly);
-          b.lmu[v2] = (cell[0] + lx * cell[2]) / AW; b.lmu[v2+1] = (cell[1] + ly * cell[3]) / AH;
-          b.ls0[v3] = s0[0]; b.ls0[v3+1] = s0[1]; b.ls0[v3+2] = s0[2];
-          b.ls1[v3] = s1[0]; b.ls1[v3+1] = s1[1]; b.ls1[v3+2] = s1[2];
-          b.cell[v4] = cell[0] / AW; b.cell[v4+1] = cell[1] / AH;
-          b.cell[v4+2] = (cell[0] + cell[2]) / AW; b.cell[v4+3] = (cell[1] + cell[3]) / AH;
-        } else {
-          b.lmu[v2] = 0; b.lmu[v2+1] = 0;
-          b.ls0[v3] = 0; b.ls0[v3+1] = 0; b.ls0[v3+2] = 0;
-          b.ls1[v3] = 0; b.ls1[v3+1] = 0; b.ls1[v3+2] = 0;
-          b.cell[v4] = 0; b.cell[v4+1] = 0; b.cell[v4+2] = 0; b.cell[v4+3] = 0;
-        }
-        if (useSh) {
-          const au = lmuv[i*2], av = lmuv[i*2+1];
-          const scsx = subLm.shcs ? subLm.shcs[0] : 1, scsy = subLm.shcs ? subLm.shcs[1] : 1;
-          const scbx = subLm.shcb ? subLm.shcb[0] : 0, scby = subLm.shcb ? subLm.shcb[1] : 0;
-          let sx = au * scsx + scbx;
-          let sy = scsy * (1.0 - av) + scby;
-          sx = sx < 0 ? 0 : (sx > 1 ? 1 : sx);
-          sy = sy < 0 ? 0 : (sy > 1 ? 1 : sy);
-          b.shu[v2] = (shCell[0] + sx * shCell[2]) / SW; b.shu[v2+1] = (shCell[1] + sy * shCell[3]) / SH;
-          b.shcell[v4] = shCell[0] / SW; b.shcell[v4+1] = shCell[1] / SH;
-          b.shcell[v4+2] = (shCell[0] + shCell[2]) / SW; b.shcell[v4+3] = (shCell[1] + shCell[3]) / SH;
-        } else {
-          b.shu[v2] = 0; b.shu[v2+1] = 0;
-          b.shcell[v4] = 0; b.shcell[v4+1] = 0; b.shcell[v4+2] = 0; b.shcell[v4+3] = 0;
-        }
-      }
-      for (let k = 0; k < sm.count; k++) b.idx[b.ic++] = sm.indices[k] + base;
-      b.vc = newV;
+      if (same) { set.add(ai); break; }
     }
   }
-  for (const b of buckets.values()) {
+  return set;
+}
+// Phase 1: pure CPU vertex merge into material buckets. Runs while texture
+// fetches/decodes are in flight; produces no GL uploads and does not touch
+// texture objects (resolved by buildStaticDrawsFinish once textures are ready).
+// Fallback on the main thread if the static-build worker fails/unavailable.
+function buildStaticDrawsCPU(scene) {
+  staticBuckets = self.StaticBuildCore.buildBuckets(scene, state.authenticPropActorIdx);
+}
+// Off-main-thread merge: worker gets a private copy of scene.bin and returns
+// transferable per-material bucket arrays; overlaps texture decode/upload work.
+function startStaticBuildWorker(sceneAb, propSet, preloaded) {
+  return new Promise((resolve, reject) => {
+    let w = preloaded || null;
+    if (!w) {
+      try { w = new Worker('static-build-worker.js'); } catch (e) { reject(e); return; }
+    }
+    w.onmessage = (ev) => {
+      if (ev.data && ev.data.ready) return;
+      try { w.terminate(); } catch {}
+      if (ev.data && ev.data.buckets) {
+        if (state.loadTimings) {
+          state.loadTimings.workerParseMs = +(ev.data.parseMs || 0).toFixed(1);
+          state.loadTimings.workerBuildMs = +(ev.data.buildMs || 0).toFixed(1);
+          state.loadTimings.workerSelfMs = +(ev.data.selfMs || 0).toFixed(1);
+        }
+        resolve(ev.data.buckets);
+      } else reject(new Error((ev.data && ev.data.error) || 'worker returned no buckets'));
+    };
+    w.onerror = (e) => {
+      try { w.terminate(); } catch {}
+      reject(new Error('static-build-worker.js ' + (e.message || 'load error')));
+    };
+    const abCopy = sceneAb.slice(0);
+    w.postMessage({ ab: abCopy, props: Array.from(propSet || []) }, [abCopy]);
+  });
+}
+
+// Phase 2: GL buffer upload + texture reference resolution after textures load.
+function buildStaticDrawsFinish() {
+  staticDraws = [];
+  ledOverlayDraws = [];
+  const texByName = textures.byName || {};
+  const lodGroups = new Map();
+  for (const b of staticBuckets) {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
     const bind = (loc, arr, size) => {
@@ -1373,13 +1385,14 @@ function buildStaticDraws(scene) {
     const ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, b.idx.subarray(0, b.ic), gl.STATIC_DRAW);
     gl.bindVertexArray(null);
+    const reflTex = b.reflName && textures.cube ? (textures.cube[b.reflName] || null) : null;
     const draw = {
       vao, count: b.ic, type: gl.UNSIGNED_INT,
-      color: b.color, tex: b.tex, uvScale: b.uvScale, additive: b.additive, masked: b.masked, shade: b.shade,
-      translucent: b.translucent, opacity: b.opacity, reflTex: b.reflTex, reflMode: b.reflTex ? 1.0 : 0.0,
+      color: b.color, tex: b.texName ? (texByName[b.texName] || null) : null, uvScale: b.uvScale, additive: b.additive, masked: b.masked, shade: b.shade,
+      translucent: b.translucent, opacity: b.opacity, reflTex, reflMode: reflTex ? 1.0 : 0.0,
       reflScale: b.reflScale, center: b.translucent ? [b.cx / Math.max(1, b.vc), b.cy / Math.max(1, b.vc), b.cz / Math.max(1, b.vc)] : null,
       specColor: b.specColor, specPow: b.specPow,
-      emissive: b.emissive, normalTex: b.normalTex, detailTex: b.detailTex, normalScale: b.normalScale, detailScale: b.detailScale, authSun: b.authSun, env: b.env,
+      emissive: b.emissive, normalTex: b.normalTexName ? (texByName[b.normalTexName] || null) : null, detailTex: b.detailTexName ? (texByName[b.detailTexName] || null) : null, normalScale: b.normalScale, detailScale: b.detailScale, authSun: b.authSun, env: b.env,
       vlm: b.vlm ? 1 : 0, hasShadow: b.hasShadow, sunRel: b.sunRel, lodOwner: b.lodOwner, lodLevel: b.lodLevel,
     };
     if (b.lodOwner >= 0) {
@@ -1400,6 +1413,9 @@ function buildStaticDraws(scene) {
   }
   state.ledOverlayDraws = ledOverlayDraws;
   state.glassDrawCount = staticTransDraws.length;
+  // GL buffers now own the static world geometry; release the CPU staging
+  // arrays (exact-sized from the worker) for GC after upload.
+  staticBuckets = null;
 }
 
 // ---------- audio ----------
@@ -1460,14 +1476,71 @@ function decodeContext() {
   // reused by the live context once the first real gesture resumes audio.
   if (!offlineDecodeCtx) {
     const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    if (OC) offlineDecodeCtx = new OC(1, 1, 48000);
+    // Authentic pad OGGs are 44.1 kHz stereo. Decode at their native rate so
+    // Firefox/Chrome decodeAudioData does not resample every cue on the CPU
+    // (slower Mac decode bursts) and decoded PCM stays at native 44.1 kHz
+    // (~8% smaller); playback nodes resample to the live device rate natively.
+    if (OC) offlineDecodeCtx = new OC(1, 1, 44100);
   }
   return offlineDecodeCtx;
+}
+// Bound resident decoded audio: 64 authentic stereo float32 cues are ~240 MB
+// PCM (~681 s at 44.1 kHz). Pre-decode only a tiny warm set (2 short cues per
+// column + active pads, <=16) in the background and keep an LRU of up to 24
+// inactive-decoded AudioBuffers, evicting only unselected, non-playing cues;
+// other cues fetch their cached OGG blob + decode on first selection. This
+// removes the large post-ready Vorbis decode burst / memory spike that could
+// stall Firefox during play. Active/selected column cues stay pinned.
+const AUDIO_PREFETCH_MAX = 16;
+const AUDIO_CACHE_MAX = 24;
+function touchAudioBuffer(key) {
+  const a = state.audio;
+  if (!a.buffers.has(key)) return;
+  const b = a.buffers.get(key);
+  a.buffers.delete(key);
+  a.buffers.set(key, b);
+}
+function enforceAudioCacheLimit(protectKey) {
+  const a = state.audio;
+  if (a.buffers.size <= AUDIO_CACHE_MAX) return;
+  const pinned = new Set();
+  if (state.active) {
+    for (const idx of state.active) { const p = padList[idx]; if (p) pinned.add(p.audioKey); }
+  }
+  if (a.colKey) for (const k of a.colKey) if (k) pinned.add(String(k).replace(':pending', ''));
+  for (const k of [...a.buffers.keys()]) {
+    if (a.buffers.size <= AUDIO_CACHE_MAX) break;
+    if (k === protectKey || pinned.has(k) || a.loading.has(k) || (a.pending && a.pending.has(k))) continue;
+    a.buffers.delete(k);
+    a.cacheEvictions = (a.cacheEvictions || 0) + 1;
+  }
+}
+// Compressed OGG cache: the whole authentic 64-cue Vorbis bank is only ~8 MB,
+// while its decoded float32 PCM is ~240 MB. Keep every compressed blob in
+// memory once fetched and pass decodeAudioData a detached copy, so LRU-evicted
+// or lazy cues can be decoded again with zero network round-trips. The bank
+// prefetch fetches blobs for all 64 pads after first playable frame; decode
+// remains bounded by AUDIO_PREFETCH_MAX/AUDIO_CACHE_MAX below.
+function fetchAudioBlob(key) {
+  const a = state.audio;
+  if (a.blobs.has(key)) { a.blobHits++; return Promise.resolve(a.blobs.get(key)); }
+  if (a.blobFetches.has(key)) return a.blobFetches.get(key);
+  const pending = fetch(`assets/audio/${key}.ogg`)
+    .then(r => { if (!r.ok) throw new Error('audio ' + r.status); return r.arrayBuffer(); })
+    .then(buf => {
+      a.blobs.set(key, buf);
+      a.blobBytes += buf.byteLength;
+      return buf;
+    })
+    .finally(() => { a.blobFetches.delete(key); });
+  a.blobFetches.set(key, pending);
+  return pending;
 }
 function loadPadBuffer(p, priority = false) {
   const a = state.audio;
   const decCtx = decodeContext();
-  if (!p || !decCtx || a.buffers.has(p.audioKey)) return Promise.resolve();
+  if (!p || !decCtx) return Promise.resolve();
+  if (a.buffers.has(p.audioKey)) { touchAudioBuffer(p.audioKey); return Promise.resolve(); }
   if (a.loading.has(p.audioKey)) {
     if (priority) {
       const queued = a.decodeQueue && a.decodeQueue.find(j => j.key === p.audioKey);
@@ -1481,11 +1554,12 @@ function loadPadBuffer(p, priority = false) {
   let finishJob;
   const pending = new Promise(resolve => { finishJob = resolve; });
   a.pending.set(p.audioKey, pending);
-  fetch(`assets/audio/${p.audioKey}.ogg`)
-    .then(r => { if (!r.ok) throw new Error('audio ' + r.status); return r.arrayBuffer(); })
+  fetchAudioBlob(p.audioKey)
     .then(buf => {
+      // decodeAudioData detaches its input ArrayBuffer; slice() keeps the
+      // cached compressed OGG reusable for a later LRU reload.
       a.decodeQueue.push({
-        key: p.audioKey, buf,
+        key: p.audioKey, buf: buf.slice(0),
         priority: priority || a.priorityKeys.has(p.audioKey),
         resolve: () => { a.pending.delete(p.audioKey); a.loading.delete(p.audioKey); finishJob(); },
       });
@@ -1509,6 +1583,7 @@ function loadPadBuffer(p, priority = false) {
 // still fetch the next OGG while decodes are running and starts after the
 // first playable frame instead of waiting for the first pointer gesture.
 const AUDIO_DECODE_CONCURRENCY = 4;
+const AUDIO_BACKGROUND_CONCURRENCY = 1;
 const AUDIO_PAD_QUIET_MS = 500;
 function audioPadBusy() {
   return state.lastPadActivityAt > 0 && performance.now() - state.lastPadActivityAt < AUDIO_PAD_QUIET_MS;
@@ -1517,7 +1592,14 @@ function pumpAudioDecodeQueue() {
   const a = state.audio;
   if (!a.decodeQueue) return;
   if (a.decodeActive === undefined) a.decodeActive = 0;
-  while (a.decodeActive < AUDIO_DECODE_CONCURRENCY && a.decodeQueue.length) {
+  // One background decode at a time (instead of four concurrent Vorbis
+  // decoders) smooths CPU/memory bursts during play; interactive/priority
+  // decodes still fan out to AUDIO_DECODE_CONCURRENCY and preempt the queue.
+  const q0 = a.decodeQueue;
+  let hasPriority = false;
+  for (let i = 0; i < q0.length; i++) { if (q0[i].priority) { hasPriority = true; break; } }
+  const concurrency = hasPriority ? AUDIO_DECODE_CONCURRENCY : AUDIO_BACKGROUND_CONCURRENCY;
+  while (a.decodeActive < concurrency && a.decodeQueue.length) {
     const q = a.decodeQueue;
     let best = -1;
     for (let i = 0; i < q.length; i++) {
@@ -1544,6 +1626,7 @@ function pumpAudioDecodeQueue() {
     try { decoding = decCtx.decodeAudioData(job.buf); } catch (e) { decoding = Promise.reject(e); }
     Promise.resolve(decoding).then(decoded => {
       a.buffers.set(job.key, decoded);
+      enforceAudioCacheLimit(job.key);
       if (a.ctx && a.ctx.state === 'running') schedulerTick();
     }).catch(err => {
       console.warn('audio decode failed', job.key, err);
@@ -1551,7 +1634,9 @@ function pumpAudioDecodeQueue() {
       const dt = performance.now() - t0;
       a.decodeStats.count++;
       a.decodeStats.totalMs += dt;
+      a.decodeStats.lastMs = dt;
       if (dt > a.decodeStats.maxMs) a.decodeStats.maxMs = dt;
+      if (dt > 30 && HITCH.decodes.length < 200) HITCH.decodes.push({ t: +(performance.now() - HITCH.t0).toFixed(1), key: job.key, ms: +dt.toFixed(1) });
       a.decodeActive--;
       job.resolve();
       pumpAudioDecodeQueue();
@@ -1561,24 +1646,66 @@ function pumpAudioDecodeQueue() {
 function startAudioPrefetch() {
   if (audioFetcherStarted) return;
   audioFetcherStarted = true;
-  // Fetch the authentic 64-pad bank after the app is already playable.
+  const a = state.audio;
+  // Phase 1: fetch all 64 compressed OGG blobs (~8 MB total) with bounded
+  // concurrency, without decoding. This warms every pad's first-use path and
+  // removes network from interactive latency; decoded PCM stays bounded.
+  const keys = [...new Set(padList.map(p => p.audioKey))];
+  let fetchIdx = 0, fetchInflight = 0;
+  const fetchPump = () => {
+    while (fetchIdx < keys.length && fetchInflight < 4) {
+      const key = keys[fetchIdx++];
+      fetchInflight++;
+      fetchAudioBlob(key).catch(() => {}).finally(() => {
+        fetchInflight--;
+        setTimeout(fetchPump, 25);
+      });
+    }
+    if (fetchIdx >= keys.length && fetchInflight === 0) {
+      hitchMark('audioBlobsCached', { count: keys.length, bytes: a.blobBytes });
+    }
+  };
+  setTimeout(fetchPump, 120);
+  // Phase 2: pre-decode a small warm set for low first-use latency: active
+  // pads plus the two shortest cues per column (<= AUDIO_PREFETCH_MAX), one
+  // background decoder at a time and yielding while pads are hot. All other
+  // cues decode on demand from the cached compressed blob.
+  const warmPads = [], warmKeys = new Set();
+  for (const idx of state.active) {
+    const p = padList[idx];
+    if (p && !warmKeys.has(p.audioKey)) { warmKeys.add(p.audioKey); warmPads.push(p); }
+  }
+  const colPads = Array.from({ length: 8 }, () => []);
+  for (const p of padList) if (p && p.gv >= 0 && p.gv < 8) colPads[p.gv].push(p);
+  const metaDur = (k) => {
+    const d = a.meta && a.meta[k] ? a.meta[k].duration : 0;
+    return d >= 9999 ? 9999 : (d || 9999);
+  };
+  for (const list of colPads) list.sort((x, y) => metaDur(x.audioKey) - metaDur(y.audioKey) || (x.audioKey < y.audioKey ? -1 : x.audioKey > y.audioKey ? 1 : 0));
+  for (let round = 0; round < 2 && warmPads.length < AUDIO_PREFETCH_MAX; round++) {
+    for (let col = 0; col < 8 && warmPads.length < AUDIO_PREFETCH_MAX; col++) {
+      const p = colPads[col][round];
+      if (!p || warmKeys.has(p.audioKey)) continue;
+      warmKeys.add(p.audioKey); warmPads.push(p);
+    }
+  }
   let idx = 0;
+  const prefetchEnd = Math.min(warmPads.length, AUDIO_PREFETCH_MAX);
   const pump = () => {
-    if (idx >= padList.length) return;
+    if (idx >= prefetchEnd) return;
     if (audioPadBusy()) { setTimeout(pump, 100); return; }
-    const a = state.audio;
-    if (a.loading.size >= AUDIO_DECODE_CONCURRENCY * 2) { setTimeout(pump, 40); return; }
-    const p = padList[idx++];
+    if (a.loading.size >= 2 || a.decodeQueue.length >= 2) { setTimeout(pump, 40); return; }
+    const p = warmPads[idx++];
     if (!a.buffers.has(p.audioKey) && !a.loading.has(p.audioKey)) {
       loadPadBuffer(p, false);
-      setTimeout(pump, 40);
+      setTimeout(pump, 60);
     } else {
       // Priority/default keys are already in flight or decoded; do not spend
       // the spacing delay on them.
       setTimeout(pump, 0);
     }
   };
-  setTimeout(pump, 120);
+  setTimeout(pump, 180);
 }
 function audioMetaFor(key, buffer) {
   const meta = state.audio.meta && state.audio.meta[key];
@@ -4973,7 +5100,28 @@ function renderFrame(dt) {
 
 let lastTime = performance.now();
 function animate(now) {
-  const dt = Math.min(0.05, Math.max(0.0001, (now - lastTime) / 1000));
+  const rawDt = now - lastTime;
+  if (rawDt > 50 && HITCH.gaps.length < 200) {
+    HITCH.gaps.push({ t: +(performance.now() - HITCH.t0).toFixed(1), dt: +rawDt.toFixed(1), phase: state.ready ? 'play' : 'load', lastMark: hitchLastMark() });
+  }
+  if (rawDt > 250) {
+    const _warnNow = performance.now();
+    if (!HITCH.lastWarnAt || _warnNow - HITCH.lastWarnAt > 5000) {
+      HITCH.lastWarnAt = _warnNow;
+      try {
+        console.warn('HITCH_GAP ' + JSON.stringify({
+          dt: +rawDt.toFixed(1), t: +(_warnNow - HITCH.t0).toFixed(1),
+          phase: state.ready ? 'play' : 'load', frames: state.frames,
+          lastMark: hitchLastMark(),
+          lastMarks: HITCH.marks.slice(-6),
+          audio: { buffers: state.audio.buffers.size, loading: state.audio.loading.size, decodeActive: state.audio.decodeActive || 0, decodeQueue: state.audio.decodeQueue ? state.audio.decodeQueue.length : 0, stats: state.audio.decodeStats || null },
+          lastUploads: HITCH.uploads.slice(-3),
+          slowUploads: HITCH.uploads.slice().sort((a, b) => (b.uploadMs + b.decodeMs) - (a.uploadMs + a.decodeMs)).slice(0, 4),
+        }));
+      } catch (e) {}
+    }
+  }
+  const dt = Math.min(0.05, Math.max(0.0001, rawDt / 1000));
   lastTime = now;
   updateGame(dt);
   renderFrame(dt);
@@ -4981,6 +5129,8 @@ function animate(now) {
   if (!state.ready && state.frames >= 1) {
     state.ready = true;
     state.readyAt = performance.now();
+    hitchMark('ready', { readyAt: +state.readyAt.toFixed(1), frames: state.frames });
+    if (new URLSearchParams(location.search).has('diag')) console.log('HITCH_DUMP ' + window.__hitchDump());
     loadingEl.hidden = true;
     // Warm the authentic pad bank after the first playable frame (never on the
     // cold-load critical path). Decodes can run without a live AudioContext.
@@ -4994,28 +5144,21 @@ async function init() {
   state.loadTimings = _lt;
   let _t = performance.now();
   const _initStart = _t;
-  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta, skyAb, padTriggerData] = await Promise.all([
-    fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
-    fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
-    fetch('assets/goat_rig.json').then(r => { if (!r.ok) throw new Error('goat_rig.json ' + r.status); return r.json(); }),
-    fetch('assets/collision.bin').then(r => { if (!r.ok) throw new Error('collision.bin ' + r.status); return r.arrayBuffer(); }),
-    fetch('assets/goat_ragdoll.json').then(r => { if (!r.ok) throw new Error('goat_ragdoll.json ' + r.status); return r.json(); }),
-    fetch('assets/authentic_props.json').then(r => { if (!r.ok) throw new Error('authentic_props.json ' + r.status); return r.json(); }),
-    fetch('assets/audio_meta.json').then(r => { if (!r.ok) throw new Error('audio_meta.json ' + r.status); return r.json(); }),
-    fetch('assets/sky.bin').then(r => { if (!r.ok) throw new Error('sky.bin ' + r.status); return r.arrayBuffer(); }),
-    fetch('assets/pad_triggers.json').then(r => { if (!r.ok) throw new Error('pad_triggers.json ' + r.status); return r.json(); }),
-  ]);
-  _lt.fetchWaitMs = +(performance.now() - _t).toFixed(1);
-  state.audio.meta = audioMeta;
-  _t = performance.now();
-  scene = parseScene(ab);
-  _lt.parseSceneMs = +(performance.now() - _t).toFixed(1);
-  _t = performance.now();
-  state.collision = parseCollision(colAb);
-  _lt.parseCollisionMs = +(performance.now() - _t).toFixed(1);
-  // Load every material texture referenced by the authentic world in parallel,
-  // plus the 64-tile pad atlas and the goat skin.
-  const jobs = [
+  const _loadT0 = _t;
+  // Begin fetching the static-build worker scripts now so its module + core
+  // script are loaded by the time scene.bin is parsed (avoids being queued
+  // behind the world texture request burst on HTTP/1.1).
+  let staticWorkerPre = null, staticWorkerReady = Promise.resolve();
+  try {
+    staticWorkerPre = new Worker('static-build-worker.js');
+    staticWorkerReady = new Promise(res => {
+      const done = () => res();
+      staticWorkerPre.addEventListener('message', ev => { if (ev.data && ev.data.ready) done(); }, { once: true });
+      staticWorkerPre.addEventListener('error', done, { once: true });
+      setTimeout(done, 300);
+    });
+  } catch (e) {}
+  const BASE_TEX_JOBS = [
     ['pad_base', 'assets/pad_base.webp', 0.5],
     ['pad_text01', 'assets/pad_text01.webp', 0.5],
     ['pad_text02', 'assets/pad_text02.webp', 0.5],
@@ -5025,31 +5168,99 @@ async function init() {
     ['PaperWhite_01', 'assets/tex/PaperWhite_01.webp', 0.0],
     ['PaperBoxGray_01', 'assets/tex/PaperBoxGray_01.webp', 0.0],
   ];
-  for (const [name, path] of Object.entries(scene.header.textures || {})) {
-    jobs.push([name, 'assets/' + path, 0.0]);
-  }
-  // Kick off every texture download/decode/upload concurrently instead of
-  // awaiting the world material batch before starting lightmaps/cubemaps/sky.
+  // Single deduped texture load table: every URL/options pair decodes once.
+  const texPromises = new Map();
+  const loadTex = (url, q = 0.5, flip = true, mip = true, fallback = [128,128,128,255], rgb = false) => {
+    const key = `${url}|${q}|${flip ? 1 : 0}|${mip ? 1 : 0}|${rgb ? 1 : 0}`;
+    let p = texPromises.get(key);
+    if (!p) { p = loadTexture(url, fallback, q, flip, mip, rgb); texPromises.set(key, p); }
+    return p;
+  };
   _t = performance.now();
-  const _loadT0 = _t;
-  const skyMeshLocal = parseSky(skyAb);
-  const jobsP = Promise.all(jobs.map(j => loadTexture(j[1], [128,128,128,255], j[2])))
-    .then(v => { _lt.texturesMs = +(performance.now() - _loadT0).toFixed(1); return v; });
+  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta, padTriggerData, skyAb] = await Promise.all([
+    _coreFetch.scene, _coreFetch.dancer, _coreFetch.goatRig, _coreFetch.collision, _coreFetch.ragdoll,
+    _coreFetch.props, _coreFetch.audioMeta, _coreFetch.padTriggers, _coreFetch.sky,
+  ]);
+  _lt.fetchWaitMs = +(performance.now() - _t).toFixed(1);
+  hitchMark('fetch-wait', { ms: _lt.fetchWaitMs });
+  state.audio.meta = audioMeta;
+  _t = performance.now();
+  scene = parseScene(ab);
+  _lt.parseSceneMs = +(performance.now() - _t).toFixed(1);
+  // Kick the off-thread static geometry merge (needs only scene.bin and the
+  // prop actor index set), wait for its scripts to enter the HTTP queue, then
+  // launch the texture request burst and parse collision on the main thread
+  // while decodes are in flight.
+  state.authenticPropActorIdx = matchAuthenticPropActors(authPropData);
+  const _workerStart = performance.now();
+  const workerP = startStaticBuildWorker(ab, state.authenticPropActorIdx, staticWorkerPre).then(buckets => {
+    staticBuckets = buckets;
+    _lt.staticBuildWorkerMs = +(performance.now() - _workerStart).toFixed(1);
+    hitchMark('static-build-worker', { ms: _lt.staticBuildWorkerMs });
+    return true;
+  }).catch(err => {
+    console.warn('static build worker failed, main-thread fallback', err);
+    _lt.staticBuildWorkerError = String(err && err.message || err);
+    buildStaticDrawsCPU(scene);
+    _lt.staticBuildWorkerMs = +(performance.now() - _workerStart).toFixed(1);
+    return false;
+  });
+  hitchMark('static-build-kickoff');
+  await staticWorkerReady;
+  _lt.workerReadyWaitMs = +(performance.now() - _workerStart).toFixed(1);
+  hitchMark('worker-scripts-ready');
+  // Issue sky (3 tiny textures, fetched right after the worker scripts) plus
+  // the long-pole lightmap/cube textures, known static textures and the
+  // parsed world texture burst (all after worker scripts are in the queue).
+  const sm = parseSky(skyAb);
+  skyMesh = sm;
+  const skyP = Promise.all([
+    loadTex(sm.header.textures.cloud, 0.0, false, true, [128,128,128,255], true),
+    loadTex(sm.header.textures.cloudNormal, 0.0, false, true, [128,128,255,255], true),
+    loadTex(sm.header.textures.stars, 0.0, false, true, [0,0,0,255], true),
+  ]).then(v => { _lt.skyMs = +(performance.now() - _loadT0).toFixed(1); return v; });
   const lmP = Promise.all([
-    loadTexture('assets/lm_avg.webp', [0,0,0,255], 0.0, false, false),
-    loadTexture('assets/lm_dir.webp', [0,0,0,255], 0.0, false, false),
-    loadTexture('assets/lm_shadow.webp', [255,255,255,255], 0.0, false, false),
+    loadTex('assets/lm_avg.webp', 0.0, false, false, [0,0,0,255], true),
+    loadTex('assets/lm_dir.webp', 0.0, false, false, [0,0,0,255], true),
+    loadTex('assets/lm_shadow.webp', 0.0, false, false, [255,255,255,255], true),
   ]).then(v => { _lt.lmAtlasesMs = +(performance.now() - _loadT0).toFixed(1); return v; });
   const cubeP = Promise.all([
-    loadTexture('assets/tex/Level_02_cube.webp', [128,128,128,255], 0.0, false, true),
-    loadTexture('assets/tex/Metal_TexCube_02_cube.webp', [128,128,128,255], 0.0, false, true),
+    loadTex('assets/tex/Level_02_cube.webp', 0.0, false, true, undefined, true),
+    loadTex('assets/tex/Metal_TexCube_02_cube.webp', 0.0, false, true, undefined, true),
   ]).then(v => { _lt.cubeTexMs = +(performance.now() - _loadT0).toFixed(1); return v; });
-  const skyP = Promise.all([
-    loadTexture(skyMeshLocal.header.textures.cloud, [128,128,128,255], 0.0, false, true),
-    loadTexture(skyMeshLocal.header.textures.cloudNormal, [128,128,255,255], 0.0, false, true),
-    loadTexture(skyMeshLocal.header.textures.stars, [0,0,0,255], 0.0, false, true),
-  ]).then(v => { _lt.skyMs = +(performance.now() - _loadT0).toFixed(1); return v; });
+  for (const j of BASE_TEX_JOBS) loadTex(j[1], j[2]);
+  // Load every material texture referenced by the authentic world in parallel,
+  // plus the 64-tile pad atlas and the goat skin. Skip duplicates already in the
+  // base list (same URL/name/options) to avoid decoding them twice.
+  const jobs = BASE_TEX_JOBS.slice();
+  const baseIdx = new Map(BASE_TEX_JOBS.map((j, i) => [j[0], i]));
+  for (const [name, path] of Object.entries(scene.header.textures || {})) {
+    const url = 'assets/' + path;
+    if (baseIdx.has(name) && BASE_TEX_JOBS[baseIdx.get(name)][1] === url) continue;
+    jobs.push([name, url, 0.0]);
+  }
+  const jobsP = Promise.all(jobs.map(j => loadTex(j[1], j[2])))
+    .then(v => { _lt.texturesMs = +(performance.now() - _loadT0).toFixed(1); return v; });
+  _t = performance.now();
+  state.collision = parseCollision(colAb);
+  _lt.parseCollisionMs = +(performance.now() - _t).toFixed(1);
+  hitchMark('parse', { sceneMs: _lt.parseSceneMs, collisionMs: _lt.parseCollisionMs });
+  // Programs were kicked off at module load; wait for async compile/link now
+  // (overlapped with asset fetch/parse/texture decode) before querying uniforms.
+  const _hadPendingPrograms = _pendingPrograms.length > 0;
+  await finishPrograms();
+  _shaderCompileMs = _hadPendingPrograms ? performance.now() - _shaderT0 : _shaderSyncMs;
+  _lt.shaderCompileMs = +_shaderCompileMs.toFixed(1);
+  hitchMark('shaders', { ms: _lt.shaderCompileMs });
+  initUniforms();
+  _t = performance.now();
+  setupMeshBufferRefs();
+  buildPadBatches();
+  buildPadTriggers(padTriggerData);
+  setupMeshesInstancing();
+  _lt.padBatchesMs = +(performance.now() - _t).toFixed(1);
   const loaded = await jobsP;
+  hitchMark('textures-ready', { ms: _lt.texturesMs });
   const byName = {};
   textures = { byName };
   jobs.forEach((j, i) => {
@@ -5067,7 +5278,6 @@ async function init() {
   textures.cube = { Level_02: cubeTex[0], Metal_TexCube_02: cubeTex[1] };
   // Authentic SM_SkySphere geometry + procedurally-authored afternoon/space skies.
   const skyTexes = await skyP;
-  skyMesh = skyMeshLocal;
   skyTex = { cloud: skyTexes[0], cloudNormal: skyTexes[1], stars: skyTexes[2] };
   state.lmAtlasNoMip = true;
   _lt.texturesTotalMs = +(performance.now() - _loadT0).toFixed(1);
@@ -5076,20 +5286,13 @@ async function init() {
   _t = performance.now();
   initPhysicsProps(authPropData);
   _lt.physicsPropsMs = +(performance.now() - _t).toFixed(1);
-  // Keep vertex buffers and index buffers around for the instanced pad VAOs.
+  await workerP;
+  hitchMark('worker-joined');
   _t = performance.now();
-  setupMeshBufferRefs();
-  _lt.meshRefsMs = +(performance.now() - _t).toFixed(1);
-  _t = performance.now();
-  buildPadBatches();
-  buildPadTriggers(padTriggerData);
-  _lt.padBatchesMs = +(performance.now() - _t).toFixed(1);
-  _t = performance.now();
-  setupMeshesInstancing();
-  _lt.instancingMs = +(performance.now() - _t).toFixed(1);
-  _t = performance.now();
-  buildStaticDraws(scene);
-  _lt.staticDrawsMs = +(performance.now() - _t).toFixed(1);
+  buildStaticDrawsFinish();
+  _lt.staticDrawsUploadMs = +(performance.now() - _t).toFixed(1);
+  _lt.staticDrawsMs = +_lt.staticDrawsUploadMs;
+  hitchMark('static-upload', { ms: _lt.staticDrawsUploadMs });
   goatModel = scene.meshes['Goat'];
   padAtlasTex = textures.pad_atlas;
   _t = performance.now();
