@@ -10,7 +10,7 @@ self.onmessage = function(e) {
     const scene = self.StaticBuildCore.parseBuildScene(e.data.ab);
     const parseMs = performance.now() - t0;
     const t1 = performance.now();
-    const buckets = self.StaticBuildCore.buildBuckets(scene, new Set(e.data.props || []));
+    const buckets = self.StaticBuildCore.buildStaticBuckets(scene, new Set(e.data.props || []));
     const buildMs = performance.now() - t1;
     const transfer = [];
     for (const b of buckets) {

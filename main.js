@@ -103,8 +103,16 @@ function mat4Perspective(fovy, aspect, near, far, out) {
 function mat4LookAt(eye, target, up, out) {
   let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
   let l = Math.hypot(zx, zy, zz) || 1; zx /= l; zy /= l; zz /= l;
-  let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
-  l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+  let ux = up[0], uy = up[1], uz = up[2];
+  let xx = uy * zz - uz * zy, xy = uz * zx - ux * zz, xz = ux * zy - uy * zx;
+  let xl = Math.hypot(xx, xy, xz);
+  if (xl < 1e-5) {
+    // Degenerate look vector parallel to up: fall back to an orthogonal reference axis.
+    ux = Math.abs(zz) < 0.9 ? 0 : 1; uy = 0; uz = Math.abs(zz) < 0.9 ? 1 : 0;
+    xx = uy * zz - uz * zy; xy = uz * zx - ux * zz; xz = ux * zy - uy * zx;
+    xl = Math.hypot(xx, xy, xz) || 1;
+  }
+  xx /= xl; xy /= xl; xz /= xl;
   const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
   const o = out || new Float32Array(16);
   o[0] = xx; o[1] = yx; o[2] = zx; o[3] = 0;
@@ -848,14 +856,14 @@ const _shaderT0 = performance.now();
 const basicProg = makeProgram(basicVS, basicFS, 'basic');
 const skyProg = makeProgram(skyVS, skyFS, 'sky');
 const padProg = makeProgram(padVS, padFS, 'pad');
-const _dqp = new URLSearchParams(location.search).get('dq') || '';
-const dancerProg = makeProgram(_dqp.includes('noskin') ? dancerVS.replace('vec4 lp = S * vec4(aPos, 1.0);', 'vec4 lp = vec4(aPos, 1.0);') : dancerVS, dancerFS, 'dancer');
+const debugQuery = new URLSearchParams(location.search).get('dq') || '';
+const dancerProg = makeProgram(debugQuery.includes('noskin') ? dancerVS.replace('vec4 lp = S * vec4(aPos, 1.0);', 'vec4 lp = vec4(aPos, 1.0);') : dancerVS, dancerFS, 'dancer');
 const goatProg = makeProgram(goatVS, goatFS, 'goat');
 let _shaderSyncMs = performance.now() - _shaderT0;
 let _shaderCompileMs = 0;
-let U = null;
+let uniforms = null;
 function initUniforms() {
-U = {
+uniforms = {
   basic: {
     vp: gl.getUniformLocation(basicProg, 'uVP'), model: gl.getUniformLocation(basicProg, 'uModel'),
     color: gl.getUniformLocation(basicProg, 'uColor'), tex: gl.getUniformLocation(basicProg, 'uTex'),
@@ -880,7 +888,7 @@ U = {
     fogCount: gl.getUniformLocation(basicProg, 'uFogCount'),
     camY: gl.getUniformLocation(basicProg, 'uCamY'),
     emissive: gl.getUniformLocation(basicProg, 'uEmissive'),
-    authSun: gl.getUniformLocation(basicProg, 'uAuthSun'),
+    receivesSun: gl.getUniformLocation(basicProg, 'uAuthSun'),
     sunRadiance: gl.getUniformLocation(basicProg, 'uSunRadiance'), vlm: gl.getUniformLocation(basicProg, 'uVlm'),
     lmShadow: gl.getUniformLocation(basicProg, 'uLmShadow'), hasShadow: gl.getUniformLocation(basicProg, 'uHasShadow'),
     shadowTexel: gl.getUniformLocation(basicProg, 'uShadowTexel'),
@@ -1065,15 +1073,23 @@ function parseSky(arrayBuffer) {
 }
 
 // ---------- scene state ----------
-// Authored GGCameraModeOrbital gameplay defaults, confirmed by a fresh native
-// Level_MMO_Launchpad query (reference/native-default-camera.txt): boom 420,
-// look-at offset +50 (UE Z), initial pitch -3072 rotators = -16.875 deg, hFOV 70.
-// The historical reference.png browser frame was captured with a closer look-at
-// reference bookmark uses the closer look-at offset/pitch and longer boom (495/45/-15.875).
+// authored GGCameraModeOrbital gameplay defaults: boom 420, look-at offset +50
+// (UE Z), initial pitch -16.875 deg, hFOV 70. the reference bookmark keeps the
+// closer look-at offset/pitch and longer boom (495/45/-15.875).
 const CAM_DEFAULT_DIST = 420, CAM_DEFAULT_TARGET_Y_OFF = 50, CAM_DEFAULT_PITCH_DEG = -16.875;
+const CAM_DEFAULT_YAW = 28.30078125 * Math.PI / 180;
+const CAM_DEFAULT_PITCH = CAM_DEFAULT_PITCH_DEG * Math.PI / 180;
 const REF_VIEW_DIST = 495, REF_VIEW_TARGET_Y_OFF = 45, REF_VIEW_PITCH_DEG = -15.875;
+const INITIAL_APP_MODE = (new URLSearchParams(location.search).get('mode') === 'goat') ? 'goat' : 'board';
 const state = {
   ready: false,
+  appMode: INITIAL_APP_MODE,
+  swoop: {
+    active: false, dir: 'in', t: 0, dur: 1.45, released: false,
+    fromEye: [0, 0, 0], fromTarget: [0, 0, 0], fromUp: [0, 1, 0],
+    fromQuat: [0, 0, 0, 1], goalEye: [0, 0, 0], goalQuat: [0, 0, 0, 1],
+    curEye: [0, 0, 0], curTarget: [0, 0, 0], curUp: [0, 1, 0],
+  },
   frames: 0,
   frameTimings: [],
   startedAt: performance.now(),
@@ -1081,7 +1097,8 @@ const state = {
   inputEvents: [],
   keyDown: new Set(),
   touch: { forward: 0, right: 0, magnitude: 0, active: false },
-  headbuttUntil: 0,
+  headbuttRemain: 0,
+  headbuttHitDone: false,
   jumpQueued: false,
   padActivations: 0,
   active: new Set(),
@@ -1125,7 +1142,7 @@ const state = {
   ragdoll: false,
   ragdollCtl: null, ragdollCollision: null, ragdollProxies: null, ragdollAccum: 0,
   ragdollStandUps: 0, ragdollEvents: [], ragdollMountOff: 15,
-  wasRagdollStartedByPlayer: false, comboBreakTime: 0,
+  wasRagdollStartedByPlayer: false, ragdollExitTime: 0,
   ragdollLaunch: null, ragdollControl: { frames: 0, applied: 0, lastDv: [0, 0, 0], lastDir: [0, 0], yaw: 0 },
   goatDisplacement: 0,
   ragdollStart: null,
@@ -1163,8 +1180,8 @@ let padAtlasTex = null;
 let skyMesh = null;
 let skyTex = null;
 
-function padWorldLoc(loc) { return [-loc[0], loc[2], -loc[1]]; }
-function padWorldScl(scl) { return [scl[0], scl[2], scl[1]]; }
+function padWorldPosition(loc) { return [-loc[0], loc[2], -loc[1]]; }
+function padWorldScale(scl) { return [scl[0], scl[2], scl[1]]; }
 
 // ---------- pad instancing ----------
 function buildPadBatches() {
@@ -1174,8 +1191,8 @@ function buildPadBatches() {
   for (const lp of lit) litByGrid.set(lp.gu + ',' + lp.gv, lp);
 
   padList = nat.map((p, i) => {
-    const pos = padWorldLoc(p.loc);
-    const scl = padWorldScl(p.scl);
+    const pos = padWorldPosition(p.loc);
+    const scl = padWorldScale(p.scl);
     const gridKey = p.gu + ',' + p.gv;
     const lp = litByGrid.get(gridKey);
     const audioKey = `${p.gv + 1}${8 - p.gu}`;
@@ -1184,8 +1201,8 @@ function buildPadBatches() {
       x: pos[0], y: pos[1], z: pos[2], sx: scl[0], sy: scl[1], sz: scl[2],
       color: p.color, channel: p.channel, bright: p.bright, contrast: p.contrast,
       text: p.text, cat: p.cat, pan: p.pan || 0.5,
-      litPos: lp ? padWorldLoc(lp.loc) : pos,
-      litScl: lp ? padWorldScl(lp.scl) : scl,
+      litPos: lp ? padWorldPosition(lp.loc) : pos,
+      litScl: lp ? padWorldScale(lp.scl) : scl,
       litColor: lp ? lp.color : p.color, litBright: lp ? lp.bright : 1.2,
       litChannel: lp ? lp.channel : p.channel, litText: lp ? lp.text : p.text,
     };
@@ -1312,7 +1329,7 @@ function growU32(a, need) {
 // Merge all placed world actors into per-material buckets (pos/nrm/uv transformed
 // into world space) so the HD 530 draws the whole room in ~43 calls instead of 249.
 let staticBuckets = null;
-function matchAuthenticPropActors(defs) {
+function matchPropActorsByTransform(defs) {
   const set = new Set();
   for (const d of defs || []) {
     if (!d || !d.mesh || !d.model || !scene.meshes[d.mesh]) continue;
@@ -1332,8 +1349,8 @@ function matchAuthenticPropActors(defs) {
 // fetches/decodes are in flight; produces no GL uploads and does not touch
 // texture objects (resolved by buildStaticDrawsFinish once textures are ready).
 // Fallback on the main thread if the static-build worker fails/unavailable.
-function buildStaticDrawsCPU(scene) {
-  staticBuckets = self.StaticBuildCore.buildBuckets(scene, state.authenticPropActorIdx);
+function buildStaticBucketsCPU(scene) {
+  staticBuckets = self.StaticBuildCore.buildBuckets(scene, state.authoredPropActorIdx);
 }
 // Off-main-thread merge: worker gets a private copy of scene.bin and returns
 // transferable per-material bucket arrays; overlaps texture decode/upload work.
@@ -1392,14 +1409,14 @@ function buildStaticDrawsFinish() {
       translucent: b.translucent, opacity: b.opacity, reflTex, reflMode: reflTex ? 1.0 : 0.0,
       reflScale: b.reflScale, center: b.translucent ? [b.cx / Math.max(1, b.vc), b.cy / Math.max(1, b.vc), b.cz / Math.max(1, b.vc)] : null,
       specColor: b.specColor, specPow: b.specPow,
-      emissive: b.emissive, normalTex: b.normalTexName ? (texByName[b.normalTexName] || null) : null, detailTex: b.detailTexName ? (texByName[b.detailTexName] || null) : null, normalScale: b.normalScale, detailScale: b.detailScale, authSun: b.authSun, env: b.env,
+      emissive: b.emissive, normalTex: b.normalTexName ? (texByName[b.normalTexName] || null) : null, detailTex: b.detailTexName ? (texByName[b.detailTexName] || null) : null, normalScale: b.normalScale, detailScale: b.detailScale, receivesSun: b.receivesSun, env: b.env,
       vlm: b.vlm ? 1 : 0, hasShadow: b.hasShadow, sunRel: b.sunRel, lodOwner: b.lodOwner, lodLevel: b.lodLevel,
     };
     if (b.lodOwner >= 0) {
       let lg = lodGroups.get(b.lodOwner);
       if (!lg) { lg = { lod0: [], lod1: [] }; lodGroups.set(b.lodOwner, lg); }
       (b.lodLevel === 1 ? lg.lod1 : lg.lod0).push(draw);
-    } else if (b.ledOverlayCol >= 0) ledOverlayDraws.push({ col: b.ledOverlayCol, draw });
+    } else if (b.ledOverlayIndex >= 0) ledOverlayDraws.push({ col: b.ledOverlayIndex, draw });
     else staticDraws.push(draw);
   }
   // opaque/masked first, translucent after, additive last
@@ -1451,13 +1468,13 @@ function ensureAudio() {
   state.audio.columnSkipped = 0;
   state.audio.columnPending = 0;
   state.audio.cycle = 0;
-  state.audio.timer = setInterval(() => schedulerTick(), 50);
+  state.audio.nextBarIdx = -1;
+  state.audio.timer = setInterval(() => schedulerTick(), 40);
   ctx.resume().catch(() => {});
   // The level's own default selection (cooked PlayerStart_2 sits in the spawn
   // column, pad 76) and any currently selected pads are the first sounds of a
   // session: start their authentic OGG fetches immediately, ahead of the lazy
-  // bank sweep, so the first thermos step already has the real cue (the base
-  // game's default pad is audible on its first step, never a filler tone).
+  // bank sweep, so the first bar downbeat already has the real cue decoded.
   for (const idx of state.active) {
     const p = padList[idx];
     if (p) loadPadBuffer(p, true);
@@ -1747,14 +1764,20 @@ function stopColumnVoice(col, when) {
   if (a.colEnd) a.colEnd[col] = 0;
   if (a.colKey) a.colKey[col] = null;
 }
-// Base-game Kismet loops each selected column cue continuously (the C<N>Loop
-// SoundCue): Kismet polls `cN != CNOld` every tick, sends Stop to the column's
-// PlaySound node, and its Stopped output selects the new row's SoundCue for
-// C<N>Loop then fires Play. A played cue's Finished output resets CNOld to 0,
-// so the next poll restarts the same cue; 1E/2E are authored as SoundNodeLooping
-// (infinite loop) while the rest restart at their exact cooked SoundCue Duration.
-// Playback is NOT gated on the thermos step (the 7 SeqAct_Delay nodes only drive
-// the Thermos_02 visual overlay).
+// Base-game Kismet (Level_MMO_Launchpad.goat, Main_Sequence):
+// `2134 SeqEvent_LevelLoaded_0` -> `1525 SeqAct_Log_0`, whose OutputLinks[0]
+// has `ActivateDelay = 6.960000038146973 s` (= 8 * 0.8700000047683716 s, one
+// full 8-beat bar at ~69 BPM) and loops back to itself. Every 6.96 s bar
+// downbeat, `1525` fires ALL 8 columns AND `1945 SeqAct_ToggleHidden_3` (the
+// 8-step Thermos_02 countdown) simultaneously.
+// Stepping on a pad ONLY queues `cN` (no immediate play or stop). On each
+// 6.96 s bar downbeat: if `cN > 0` and `cN != CNOld`, the old column voice
+// stops and the queued cue starts right on the downbeat; if `cN == CNOld`
+// (e.g. a 16-beat or 32-beat cue still mid-phrase, or a SoundNodeLooping cue),
+// it continues uninterrupted until its Finished event resets `CNOld = 0`.
+const LAUNCHPAD_BEAT_SEC = 0.8700000047683716;
+const LAUNCHPAD_BAR_SEC = 6.960000038146973;
+
 function startColumnCue(col, p, when, reason) {
   const a = state.audio;
   if (!a || !a.ctx || !p) return false;
@@ -1781,12 +1804,11 @@ function startColumnCue(col, p, when, reason) {
   a.colEnd[col] = meta.loop ? Infinity : when + dur;
   a.columnScheduled = (a.columnScheduled || 0) + 1;
   if (!a.columnLog) a.columnLog = [];
-  const BEAT = 0.8700000047683716;
   a.columnLog.push({
     t: +when.toFixed(3), col, key: p.audioKey,
-    beats: Math.round(dur / BEAT), cycles: +(dur / (BEAT * 8)).toFixed(2),
+    beats: Math.round(dur / LAUNCHPAD_BEAT_SEC), cycles: +(dur / LAUNCHPAD_BAR_SEC).toFixed(2),
     volume: +(meta.volume || 1).toFixed(2),
-    action: reason === 'select' ? 'play-immediate' : (reason === 'loop' ? 'loop' : 'play'),
+    action: reason === 'loop' ? 'play-loop' : (reason === 'switch' ? 'switch-on-bar' : 'play-on-bar'),
   });
   if (a.columnLog.length > 200) a.columnLog.shift();
   return true;
@@ -1800,24 +1822,18 @@ function sampleAudioRmsOnce() {
   for (let i = 0; i < b.length; i++) sum += b[i] * b[i];
   return Math.sqrt(sum / b.length);
 }
-// Base-game Kismet: a pad touch updates cN; the polled Stop->Stopped chain fires
-// immediately on the next tick, stopping the old column voice and starting the
-// new C<N>Loop cue at once (no thermos-step gate).
+// Base-game Kismet: touching a pad updates cN (and toggles its lit overlay),
+// queuing it for the next 6.96 s bar downbeat. No sound is started or stopped
+// mid-bar; the current column phrase finishes cleanly or switches on the bar.
 function stageColumnSelection(p, source) {
   const a = state.audio;
-  const stoppedOld = !!(a.colSource && a.colSource[p.gv]);
-  stopColumnVoice(p.gv);
   if (!a.selectionLog) a.selectionLog = [];
+  const hadVoice = !!(a.colSource && a.colSource[p.gv]);
   a.selectionLog.push({
     t: a.ctx ? +a.ctx.currentTime.toFixed(3) : +(performance.now() / 1000).toFixed(3),
-    col: p.gv, key: p.audioKey, source: source || '', action: stoppedOld ? 'stop-old' : 'stage',
+    col: p.gv, key: p.audioKey, source: source || '', action: hadVoice ? 'queue-replace' : 'queue',
   });
   if (a.selectionLog.length > 128) a.selectionLog.shift();
-  // Start immediately when the AudioContext is live; if it is not unlocked yet
-  // (or the buffer is still decoding), schedulerTick starts it on the next tick.
-  if (a.ctx && a.ctx.state === 'running' && a.buffers.has(p.audioKey)) {
-    startColumnCue(p.gv, p, a.ctx.currentTime + 0.005, 'select');
-  }
 }
 // Authored Goatpad shortAudio set (from the 1337 soundboard / launchpad.js transport):
 // plays on every other 8-beat cycle; all selected pads play on the alternating cycle.
@@ -1847,11 +1863,9 @@ function activatePad(p, source) {
 function deactivatePad(p, source) {
   if (!p || !state.active.has(p.index)) return { active: false };
   state.active.delete(p.index);
-  // Authentic Kismet deselect (cN -> 0): the poll gate `cN > 0` fails, so the
-  // column PlaySound_0 Stop node is NOT fired. The current C<N>Loop voice is
-  // left to play out on its own (non-looping cues finish their authored
-  // Duration; keys 15/25 SoundNodeLooping keep looping) until another pad in
-  // the same column is selected, which fires Stop -> Stopped -> Play.
+  // Authentic Kismet deselect (cN -> 0): does not cut off a non-looping phrase
+  // mid-bar; at the next 6.96 s bar boundary the column won't retrigger (and
+  // SoundNodeLooping cues 15/25 stop cleanly on the bar instead of looping forever).
   const a = state.audio;
   if (a) {
     if (!a.selectionLog) a.selectionLog = [];
@@ -1875,67 +1889,107 @@ function togglePad(p, source) {
 function triggerPadByIndex(i, source) {
   return togglePad(padList[i], source);
 }
-const schedColPad = new Int32Array(8);
+const scheduledColumnPads = new Int32Array(8);
+function fireBarDownbeat(barIdx, when) {
+  const a = state.audio;
+  a.cycle = barIdx;
+  // Allocation-free per-column active-pad lookup (c1..c8).
+  for (let col = 0; col < 8; col++) scheduledColumnPads[col] = -1;
+  for (let i = 0, n = padList.length; i < n; i++) {
+    if (!state.active.has(i)) continue;
+    const q = padList[i];
+    if (q && q.gv >= 0 && q.gv < 8 && scheduledColumnPads[q.gv] < 0) scheduledColumnPads[q.gv] = i;
+  }
+  // All 8 columns evaluate simultaneously on the exact 6.96 s bar downbeat.
+  // Tolerance of 0.08 s accounts for 8/16/32-beat cue durations (6.9565 s,
+  // 13.913 s, 27.826 s) finishing 3.5..14 ms before the 6.96 s bar tick
+  // (where Kismet's PlaySound Finished output resets CNOld = 0).
+  const FINISH_EPS = 0.08;
+  for (let col = 0; col < 8; col++) {
+    const pi = scheduledColumnPads[col];
+    const p = pi >= 0 ? padList[pi] : null;
+    const prevKey = a.colKey[col];
+    const prevEnd = a.colEnd[col] || 0;
+    const prevStillPlaying = !!(a.colSource[col] && prevKey && !String(prevKey).endsWith(':pending') &&
+      (prevEnd === Infinity || prevEnd > when + FINISH_EPS));
+
+    if (!prevStillPlaying && a.colSource[col]) {
+      // Previous phrase finished before this bar -> CNOld reset to 0.
+      a.colSource[col] = null;
+      a.colKey[col] = null;
+      a.colEnd[col] = 0;
+    }
+
+    if (!p) {
+      // cN == 0 (column deselected): stop infinite SoundNodeLooping cues
+      // (15/25) cleanly on the bar; let non-looping phrases finish naturally.
+      if (prevStillPlaying && prevEnd === Infinity) {
+        stopColumnVoice(col, when);
+        a.columnLog.push({ t: +when.toFixed(3), col, key: prevKey, action: 'stop-loop-on-bar' });
+        if (a.columnLog.length > 200) a.columnLog.shift();
+      }
+      continue;
+    }
+
+    if (prevStillPlaying && prevKey === p.audioKey) {
+      // cN == CNOld and cue is still mid-phrase (16-beat, 32-beat, or looping):
+      // Kismet does nothing — let it continue seamlessly across this bar!
+      a.columnSkipped = (a.columnSkipped || 0) + 1;
+      a.columnLog.push({ t: +when.toFixed(3), col, key: p.audioKey, action: 'skip-still-sounding' });
+      if (a.columnLog.length > 200) a.columnLog.shift();
+      continue;
+    }
+
+    // cN > 0 and (CNOld == 0 or cN != CNOld): stop old voice (if switching)
+    // and start the queued pad cue right on the exact bar downbeat.
+    const reason = prevStillPlaying ? 'switch' : (prevKey === p.audioKey ? 'loop' : 'play');
+    startColumnCue(col, p, when, reason);
+  }
+}
 function schedulerTick() {
   const a = state.audio;
   if (!a.ctx || a.ctx.state !== 'running') return;
-  // Authentic Kismet column loops (see startColumnCue): selected columns play
-  // immediately and restart at their cooked SoundCue Duration; 4-beat/8-beat/
-  // 16-beat/32-beat cues are continuous loops, not thermos-step triggers.
   if (!a.colEnd) a.colEnd = new Array(8).fill(0);
   if (!a.colSource) a.colSource = new Array(8).fill(null);
   if (!a.colKey) a.colKey = new Array(8).fill(null);
   if (!a.columnLog) a.columnLog = [];
-  const now = a.ctx.currentTime;
-  const horizon = now + 0.20;
-  // Allocation-free per-column active-pad lookup (one plain scan, no Set
-  // iterators in this 20 Hz timer; avoids GC slices during gameplay).
-  for (let col = 0; col < 8; col++) schedColPad[col] = -1;
-  for (let i = 0, n = padList.length; i < n; i++) {
-    if (!state.active.has(i)) continue;
-    const q = padList[i];
-    if (q && q.gv >= 0 && q.gv < 8 && schedColPad[q.gv] < 0) schedColPad[q.gv] = i;
+  const ctxNow = a.ctx.currentTime;
+  const perfNowSec = performance.now() / 1000;
+  const startSec = state.transportStart / 1000;
+  const elapsedSec = Math.max(0, perfNowSec - startSec);
+  const currentBar = Math.floor(elapsedSec / LAUNCHPAD_BAR_SEC);
+
+  // Initialize nextBarIdx to the upcoming 6.96 s bar downbeat so unlocking
+  // audio mid-bar snaps cleanly to the next thermos reset (never replays old bars).
+  if (a.nextBarIdx === undefined || a.nextBarIdx < 0) {
+    a.nextBarIdx = currentBar + 1;
   }
-  for (let col = 0; col < 8; col++) {
-    const pi = schedColPad[col];
-    const p = pi >= 0 ? padList[pi] : null;
-    if (!p) {
-      // cN = 0: Kismet no longer polls this column, so a non-looping cue
-      // finishes naturally (no restart loop); retire the finished voice so a
-      // later selection/state read is accurate. Looping tails stay active.
-      if (a.colSource[col] && a.colKey[col]) {
-        const key = a.colKey[col];
-        const buf = a.buffers.get(key);
-        const meta = buf ? audioMetaFor(key, buf) : null;
-        if (meta && !meta.loop && (a.colEnd[col] || 0) > 0 && now > a.colEnd[col] + 0.05) {
-          a.colSource[col] = null;
-          a.colKey[col] = null;
-          a.colEnd[col] = 0;
-        }
-      }
-      continue;
+
+  // Schedule any bar downbeat within the 200 ms WebAudio lookahead window.
+  const LOOKAHEAD_SEC = 0.20;
+  let guard = 0;
+  while (guard++ < 4) {
+    const barWallSec = startSec + a.nextBarIdx * LAUNCHPAD_BAR_SEC;
+    const leadSec = barWallSec - perfNowSec;
+    if (leadSec > LOOKAHEAD_SEC) break;
+    if (leadSec < -0.25) {
+      // Tab was backgrounded or paused: jump cleanly to the next live bar.
+      a.nextBarIdx = currentBar + 1;
+      break;
     }
-    const buf = a.buffers.get(p.audioKey);
-    if (!buf) { startColumnCue(col, p, now + 0.005, 'play'); continue; }
-    const meta = audioMetaFor(p.audioKey, buf);
-    const keyTag = p.audioKey;
-    if (!a.colSource[col] || a.colKey[col] !== keyTag) {
-      startColumnCue(col, p, now + 0.005, 'play');
-    } else if (!meta.loop && (a.colEnd[col] || 0) <= horizon) {
-      const when = Math.max(a.colEnd[col] || now, now + 0.005);
-      startColumnCue(col, p, when, 'loop');
-    }
+    const when = Math.max(ctxNow + 0.005, ctxNow + leadSec);
+    fireBarDownbeat(a.nextBarIdx, when);
+    a.nextBarIdx++;
   }
 }
 
 // ---------- input ----------
 const TRIGGER_CODES = ['Digit1','Digit2','Digit3','Digit4','Digit5','Digit6','Digit7','Digit8','Digit9','Digit0','Minus','Equal'];
 
-// ---------- authentic GGGoat ragdoll (mined GGGoat.uc rules + cooked PhysicsAsset) ----------
-// tools/build_ragdoll.mjs bundles the extracted 27-body / 26-joint PhysX solver
-// and GGGoat Ragdoll controller from goatpad dashboard/3d with the cooked
-// goat-ragdoll.json. Coordinates: solver collision space = (-appX, appY, appZ)
-// (the old renderer's sceneRoot X mirror); UE = [cx, -cz, cy].
+// ---------- goat ragdoll (GGGoat rules + cooked physics asset) ----------
+// ragdoll-lib.js bundles the 27-body / 26-joint PhysX solver and GGGoat ragdoll
+// controller with the cooked goat_ragdoll.json data. Coordinates are unmirrored
+// app world space; UE = [cx, -cz, cy].
 function buildRagdollCollision() {
   const c = state.collision;
   if (!c) return null;
@@ -2001,8 +2055,8 @@ function buildRagdollCollision() {
   }
   const triOut = [0, 0, 0];
   function sphereContacts(center, radius, sink) {
-    // collision -> app: negate X
-    const px = -center.x, py = center.y, pz = center.z;
+    // Unmirrored app world space: solver coordinates === app world coordinates.
+    const px = center.x, py = center.y, pz = center.z;
     let count = 0;
     const cap = sink.capacity !== undefined ? sink.capacity : sink.slots.length;
     const cand = collectTrisInBox(px - radius, pz - radius, px + radius, pz + radius);
@@ -2044,8 +2098,8 @@ function buildRagdollCollision() {
         nx = dx/dist; ny = dy/dist; nz = dz/dist; depth = radius - dist;
       }
       const slot = sink.slots[count++];
-      slot.normal.set(-nx, ny, nz);
-      slot.point.set(-triOut[0], triOut[1], triOut[2]);
+      slot.normal.set(nx, ny, nz);
+      slot.point.set(triOut[0], triOut[1], triOut[2]);
       slot.depth = depth;
     }
     for (let k = 0; k < boxes.length; k++) {
@@ -2084,9 +2138,9 @@ function buildRagdollCollision() {
         triOut[0] = px - nx * best; triOut[1] = py - ny * best; triOut[2] = pz - nz * best;
       }
       const slot = sink.slots[count++];
-      slot.normal.set(-nx, ny, nz);
+      slot.normal.set(nx, ny, nz);
       if (d2 > 1e-10) triOut[0] = qx, triOut[1] = cy, triOut[2] = qz;
-      slot.point.set(-triOut[0], triOut[1], triOut[2]);
+      slot.point.set(triOut[0], triOut[1], triOut[2]);
       slot.depth = depth;
     }
     sink.count = count;
@@ -2122,15 +2176,18 @@ function buildRagdoll(data) {
     model: new T.Matrix4(), mount: new T.Matrix4(), localM: new T.Matrix4(), localWorld: new T.Matrix4(),
     q: new T.Quaternion(), v: new T.Vector3(), s: new T.Vector3(1, 1, 1),
   };
+  // UE3 PhysX PHYS_RigidBody uses WorldGravityZ (-750 u/s^2), whereas
+  // APawn::physFalling uses 2*WorldGravityZ (-1500 u/s^2) — which is why
+  // ragdolling mid-jump or on a pad bounce gets 2x the height in Goat Simulator.
   state.ragdollCtl = RL.createRagdollController({
     data, skeleton: { bones: proxies }, collision: state.ragdollCollision,
-    options: { gravityY: -750, substeps: 2, playerRadius: 25, playerHalfHeight: 46 },
+    options: { mirroredX: false, gravityY: -GRAVITY_Z, substeps: 2, positionIterations: 5, playerRadius: 25, playerHalfHeight: 46 },
   });
 }
 
-function goatModelMatrixInto(target, g) {
+function goatModelMatrixInto(target, g, sc = 1.0) {
   const y = state.groundY + g.y + 48.5;
-  const a = g.yaw + Math.PI, c = Math.cos(a), sn = Math.sin(a), sc = 1.05;
+  const a = g.yaw + Math.PI, c = Math.cos(a), sn = Math.sin(a);
   const e = target.elements;
   e[0]=c*sc; e[1]=0; e[2]=-sn*sc; e[3]=0;
   e[4]=0; e[5]=sc; e[6]=0; e[7]=0;
@@ -2139,14 +2196,13 @@ function goatModelMatrixInto(target, g) {
   return target;
 }
 
-// Sync the proxy bone hierarchy from the animated rig in app world space.
+// Sync the proxy bone hierarchy from the animated rig in unmirrored app world space (scale 1.0).
 function syncRagdollProxiesFromRig() {
   if (!state.ragdollCtl) return;
   const rig = goatRig, ps = state.ragdollProxies, sc = state.ragdollScratch;
   const g = state.goat;
-  goatModelMatrixInto(sc.model, g);
+  goatModelMatrixInto(sc.model, g, 1.0);
   for (let i = 0; i < ps.length; i++) {
-    sc.localM.copy(new (window.RagdollLib.THREE.Matrix4)());
     sc.localM.elements.set(rig.localMats[i]);
     const e = sc.localM.elements;
     ps[i].position.set(e[12], e[13], e[14]);
@@ -2196,12 +2252,34 @@ function updateRagdollGame(dt) {
   while (state.ragdollAccum >= h && steps < 8) {
     const cr = ctl.rootBody();
     if (ctl.state === 'active' && cr && clen > 1e-4) {
-      const dv = RAGDOLL_AIR_CONTROL_ACCEL * ctlMag * h;
-      // app world +x = solver -x, app world +z = solver +z (see startRagdollFromVelocity)
-      cr.velocity.x -= cdx * dv;
-      cr.velocity.z += cdz * dv;
+      // Wake sleeping ragdoll so WASD immediately steers in midair or rolls/flops on the ground.
+      if (ctl.solver && ctl.solver.wake) ctl.solver.wake();
+      const bodies = ctl.bodies || [];
+      const inAirNow = ctl.inAir ? ctl.inAir() : false;
+      // In midair: crisp air-control acceleration (1100 u/s^2) equally across
+      // all 27 bodies + flip/spin angular velocity.
+      // On the ground: at -750 gravity, PhysMat_Goat friction is 3.5 * 750 = 2625 u/s^2,
+      // so apply 3800 u/s^2 flop/roll acceleration (capped at 480 u/s) + gentle hop.
+      const horizSpeed = Math.hypot(cr.velocity.x, cr.velocity.z);
+      const speedCap = inAirNow ? AIR_SPEED : 480;
+      const alongDir = cr.velocity.x * cdx + cr.velocity.z * cdz;
+      const accel = inAirNow ? 1100 : (alongDir < speedCap ? 3800 : 900);
+      const dv = accel * ctlMag * h;
+      const svx = cdx * dv, svz = cdz * dv;
+      const unstickY = (!inAirNow && cr.velocity.y < 110) ? (520 * ctlMag * h) : 0;
+      // Right-handed roll axis = up x moveDir = (0,1,0) x (cdx,0,cdz) = (cdz, 0, -cdx)
+      const rollTorque = (inAirNow ? 10.0 : 18.0) * ctlMag * h;
+      const rax = cdz * rollTorque, raz = -cdx * rollTorque;
+      for (let bi = 0; bi < bodies.length; bi++) {
+        const b = bodies[bi];
+        b.velocity.x += svx;
+        b.velocity.z += svz;
+        if (unstickY > 0) b.velocity.y += unstickY;
+        b.angularVelocity.x += rax;
+        b.angularVelocity.z += raz;
+      }
       const ldv = state.ragdollControl.lastDv, ldir = state.ragdollControl.lastDir;
-      ldv[0] = -(cdx * dv); ldv[1] = 0; ldv[2] = cdz * dv;
+      ldv[0] = svx; ldv[1] = unstickY; ldv[2] = svz;
       ldir[0] = cdx; ldir[1] = cdz;
     }
     ctl.step(h);
@@ -2211,9 +2289,16 @@ function updateRagdollGame(dt) {
       const ho = ctl.takeHandoff();
       if (ho) {
         const u = ho.location;
-        g.x = -u[0]; g.z = -u[1]; g.y = Math.max(0, u[2] - (state.groundY + 48.5));
-        g.vx = -ho.velocity[0]; g.vz = -ho.velocity[1]; g.vy = ho.velocity[2];
-        g.yaw = -ho.yaw - Math.PI / 2;
+        // threeToUeArray returns [x, -z, y] -> app world is (u[0], u[2], -u[1]).
+        g.x = u[0]; g.z = -u[1];
+        const supH = querySupport(g.x, g.z, u[2] + 120);
+        if (supH !== null) { state.supportTop = supH; state.groundY = supH + state.groundSupportOff; }
+        // GGGoat.StandUp pushes the pawn straight down to the floor (moveSmooth)
+        // before blending PhysicsWeight -> 0, so the goat never hovers mid-air.
+        g.y = 0;
+        g.vx = 0; g.vz = 0; g.vy = 0;
+        if (ho.yaw !== null && ho.yaw !== undefined && Number.isFinite(ho.yaw)) g.yaw = ho.yaw;
+        resetWallBasis(g);
         g.grounded = true; state.landRemain = 0; state.airStart = null; g.clip = 'Idle';
         state.fallState = 'none'; state.fallAirElapsed = 0;
         state.ragdollStandUps++;
@@ -2225,10 +2310,15 @@ function updateRagdollGame(dt) {
   const root = ctl.rootBody();
   if (ctl.state === 'active' && root) {
     const p = root.position;
-    // root body collision -> app world (-x, y, z); follow with the pawn/camera
-    g.x = -p.x; g.z = p.z; // camera target tracks 18 units above the solved pawn root (Pawn.Location + look-at offset)
+    // Unmirrored app world: solver position/velocity === app world position/velocity.
+    g.x = p.x; g.z = p.z;
+    state.ragdollLastRootY = p.y;
+    // Keep state.groundY tracking the real surface beneath the ragdoll so
+    // falling off the Launchpad onto the desk/floor never leaves groundY stale.
+    const supR = querySupport(g.x, g.z, p.y + 80);
+    if (supR !== null) { state.supportTop = supR; state.groundY = supR + state.groundSupportOff; }
     g.y = p.y + 18 - (state.groundY + 45);
-    g.vx = -root.velocity.x; g.vz = root.velocity.z; g.vy = root.velocity.y;
+    g.vx = root.velocity.x; g.vz = root.velocity.z; g.vy = root.velocity.y;
     if (state.ragdollStart) {
       const disp = Math.hypot(g.x - state.ragdollStart.x, g.z - state.ragdollStart.z) / 100;
       if (disp > state.goatDisplacement) state.goatDisplacement = disp;
@@ -2239,9 +2329,11 @@ function updateRagdollGame(dt) {
     g.roll = 0; g.pitch = 0; g.spinX = 0; g.spinZ = 0;
     g.grounded = true; state.landRemain = 0; state.airStart = null;
     state.fallState = 'none'; state.fallAirElapsed = 0;
-    const sup = querySupport(g.x, g.z, state.supportTop + Math.abs(g.y) + 300);
+    const refY = state.ragdollLastRootY !== undefined ? state.ragdollLastRootY : (state.groundY + g.y);
+    const sup = querySupport(g.x, g.z, refY + 120);
     if (sup !== null) { state.supportTop = sup; state.groundY = sup + state.groundSupportOff; }
     g.y = 0; g.vy = 0; g.vx = 0; g.vz = 0;
+    resetWallBasis(g);
     const rb = document.getElementById('ragdollButton');
     if (rb) rb.setAttribute('aria-pressed', 'false');
   }
@@ -2264,11 +2356,8 @@ function applyRagdollPose() {
     sc.localWorld.elements.set(rig.worlds[i]);
     ps[i].matrixWorld.copy(sc.model).multiply(sc.localWorld);
   }
+  // Unmirrored right-handed mount (det = +1, scale = 1.0): NO row-0 negation!
   sc.mount.copy(sc.model);
-  sc.mount.elements[0] = -sc.mount.elements[0];
-  sc.mount.elements[4] = -sc.mount.elements[4];
-  sc.mount.elements[8] = -sc.mount.elements[8];
-  sc.mount.elements[12] = -sc.mount.elements[12];
   ctl.setMount(sc.mount);
   ctl.writePose();
   const qa = _ragQ4;
@@ -2281,6 +2370,148 @@ function applyRagdollPose() {
   for (let i = 0; i < ps.length; i++) {
     mat4Multiply(rig.worlds[i], rig.invRest[i], _ragTmpM);
     rig.skinned.set(_ragTmpM, i * 16);
+  }
+}
+// Live 4-link floppy ragdoll tongue chain (Tongue_01..04, indices 8..11):
+// In Goat Simulator, the tongue dangles and flops with gravity & head inertia
+// even while standing, walking, sprinting, jumping, and headbutting.
+const _tongue = {
+  init: false,
+  p: Array.from({ length: 5 }, () => new Float32Array(3)),
+  prev: Array.from({ length: 5 }, () => new Float32Array(3)),
+  a: Array.from({ length: 5 }, () => new Float32Array(3)),
+  len: new Float32Array(4),
+  invG: new Float32Array(16),
+  wTmp: new Float32Array(16),
+};
+function _mat4TransformPoint(m, x, y, z, out) {
+  out[0] = m[0] * x + m[4] * y + m[8] * z + m[12];
+  out[1] = m[1] * x + m[5] * y + m[9] * z + m[13];
+  out[2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+}
+function _mat4InvRigidScale(m, out) {
+  // _gOut is T * R * S(uniform). Invert cleanly without allocations.
+  const sx = Math.hypot(m[0], m[1], m[2]) || 1;
+  const invS2 = 1 / (sx * sx);
+  out[0] = m[0] * invS2; out[4] = m[1] * invS2; out[8] = m[2] * invS2;
+  out[1] = m[4] * invS2; out[5] = m[5] * invS2; out[9] = m[6] * invS2;
+  out[2] = m[8] * invS2; out[6] = m[9] * invS2; out[10] = m[10] * invS2;
+  out[3] = 0; out[7] = 0; out[11] = 0; out[15] = 1;
+  const tx = m[12], ty = m[13], tz = m[14];
+  out[12] = -(out[0] * tx + out[4] * ty + out[8] * tz);
+  out[13] = -(out[1] * tx + out[5] * ty + out[9] * tz);
+  out[14] = -(out[2] * tx + out[6] * ty + out[10] * tz);
+}
+function applyFloppyTongue(dt) {
+  const rig = goatRig;
+  if (!rig || !rig.worlds || rig.bones < 12) return;
+  const tb = [8, 9, 10, 11]; // Tongue_01..Tongue_04
+  const T = _tongue;
+  // Animated world positions of Tongue_01..04 + extrapolated tip
+  for (let k = 0; k < 4; k++) {
+    const w = rig.worlds[tb[k]];
+    _mat4TransformPoint(_gOut, w[12], w[13], w[14], T.a[k]);
+  }
+  {
+    const a2 = T.a[2], a3 = T.a[3], a4 = T.a[4];
+    let dx = a3[0] - a2[0], dy = a3[1] - a2[1], dz = a3[2] - a2[2];
+    const dl = Math.hypot(dx, dy, dz) || 1;
+    a4[0] = a3[0] + (dx / dl) * 7.5;
+    a4[1] = a3[1] + (dy / dl) * 7.5;
+    a4[2] = a3[2] + (dz / dl) * 7.5;
+  }
+  for (let k = 0; k < 4; k++) {
+    T.len[k] = Math.hypot(T.a[k + 1][0] - T.a[k][0], T.a[k + 1][1] - T.a[k][1], T.a[k + 1][2] - T.a[k][2]) || 6;
+  }
+  const jumpDist = Math.hypot(T.a[0][0] - T.p[0][0], T.a[0][1] - T.p[0][1], T.a[0][2] - T.p[0][2]);
+  if (!T.init || jumpDist > 250 || !Number.isFinite(jumpDist)) {
+    for (let k = 0; k < 5; k++) {
+      T.p[k][0] = T.prev[k][0] = T.a[k][0];
+      T.p[k][1] = T.prev[k][1] = T.a[k][1];
+      T.p[k][2] = T.prev[k][2] = T.a[k][2];
+    }
+    T.init = true;
+    return;
+  }
+  const h = Math.min(Math.max(dt, 1 / 240), 1 / 30);
+  const h2 = h * h;
+  // Pin base node to Tongue_01 mouth attachment
+  T.p[0][0] = T.prev[0][0] = T.a[0][0];
+  T.p[0][1] = T.prev[0][1] = T.a[0][1];
+  T.p[0][2] = T.prev[0][2] = T.a[0][2];
+  const stiff = [0, 26, 16, 10, 6];
+  for (let k = 1; k < 5; k++) {
+    const pk = T.p[k], pr = T.prev[k], ak = T.a[k];
+    const vx = (pk[0] - pr[0]) * 0.90;
+    const vy = (pk[1] - pr[1]) * 0.90;
+    const vz = (pk[2] - pr[2]) * 0.90;
+    pr[0] = pk[0]; pr[1] = pk[1]; pr[2] = pk[2];
+    const st = stiff[k];
+    pk[0] += vx + (ak[0] - pk[0]) * st * h2;
+    pk[1] += vy + (-GRAVITY_Z + (ak[1] - pk[1]) * st) * h2;
+    pk[2] += vz + (ak[2] - pk[2]) * st * h2;
+  }
+  // 4 iterations of exact bone-length + swing-cone constraints (matches 20-28 deg/joint)
+  const cosLim = 0.85; // ~31 deg max swing per joint -> floppy without clipping into skull
+  for (let it = 0; it < 4; it++) {
+    for (let k = 0; k < 4; k++) {
+      const p0 = T.p[k], p1 = T.p[k + 1], a0 = T.a[k], a1 = T.a[k + 1];
+      const L = T.len[k];
+      let dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+      let d = Math.hypot(dx, dy, dz) || 1e-5;
+      dx /= d; dy /= d; dz /= d;
+      let rx = a1[0] - a0[0], ry = a1[1] - a0[1], rz = a1[2] - a0[2];
+      const rl = Math.hypot(rx, ry, rz) || 1;
+      rx /= rl; ry /= rl; rz /= rl;
+      const dot = dx * rx + dy * ry + dz * rz;
+      if (dot < cosLim) {
+        // Project onto swing cone boundary around animated rest direction
+        let px = dx - rx * dot, py = dy - ry * dot, pz = dz - rz * dot;
+        const pl = Math.hypot(px, py, pz) || 1e-5;
+        const sinLim = Math.sqrt(1 - cosLim * cosLim);
+        dx = rx * cosLim + (px / pl) * sinLim;
+        dy = ry * cosLim + (py / pl) * sinLim;
+        dz = rz * cosLim + (pz / pl) * sinLim;
+      }
+      p1[0] = p0[0] + dx * L;
+      p1[1] = p0[1] + dy * L;
+      p1[2] = p0[2] + dz * L;
+    }
+  }
+  // Write solved world tongue chain back into rig.worlds[8..11] & skinned matrices
+  _mat4InvRigidScale(_gOut, T.invG);
+  const pRig = [0, 0, 0], nRig = [0, 0, 0], aRig = [0, 0, 0], anRig = [0, 0, 0];
+  for (let k = 0; k < 4; k++) {
+    const bi = tb[k];
+    const w = rig.worlds[bi];
+    _mat4TransformPoint(T.invG, T.p[k][0], T.p[k][1], T.p[k][2], pRig);
+    _mat4TransformPoint(T.invG, T.p[k + 1][0], T.p[k + 1][1], T.p[k + 1][2], nRig);
+    _mat4TransformPoint(T.invG, T.a[k][0], T.a[k][1], T.a[k][2], aRig);
+    _mat4TransformPoint(T.invG, T.a[k + 1][0], T.a[k + 1][1], T.a[k + 1][2], anRig);
+    let ux = anRig[0] - aRig[0], uy = anRig[1] - aRig[1], uz = anRig[2] - aRig[2];
+    let ul = Math.hypot(ux, uy, uz) || 1; ux /= ul; uy /= ul; uz /= ul;
+    let vx = nRig[0] - pRig[0], vy = nRig[1] - pRig[1], vz = nRig[2] - pRig[2];
+    let vl = Math.hypot(vx, vy, vz) || 1; vx /= vl; vy /= vl; vz /= vl;
+    // Shortest-arc Rodrigues rotation from u -> v in rig space
+    const c = Math.max(-1, Math.min(1, ux * vx + uy * vy + uz * vz));
+    let cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+    const s = Math.hypot(cx, cy, cz);
+    if (s > 1e-5) {
+      cx /= s; cy /= s; cz /= s;
+      const omc = 1 - c;
+      const r00 = c + cx * cx * omc,      r01 = cx * cy * omc - cz * s, r02 = cx * cz * omc + cy * s;
+      const r10 = cy * cx * omc + cz * s, r11 = c + cy * cy * omc,      r12 = cy * cz * omc - cx * s;
+      const r20 = cz * cx * omc - cy * s, r21 = cz * cy * omc + cx * s, r22 = c + cz * cz * omc;
+      for (let col = 0; col < 3; col++) {
+        const bx = w[col * 4], by = w[col * 4 + 1], bz = w[col * 4 + 2];
+        w[col * 4]     = r00 * bx + r01 * by + r02 * bz;
+        w[col * 4 + 1] = r10 * bx + r11 * by + r12 * bz;
+        w[col * 4 + 2] = r20 * bx + r21 * by + r22 * bz;
+      }
+    }
+    w[12] = pRig[0]; w[13] = pRig[1]; w[14] = pRig[2];
+    mat4Multiply(w, rig.invRest[bi], _ragTmpM);
+    rig.skinned.set(_ragTmpM, bi * 16);
   }
 }
 const _ragTmpM = new Float32Array(16);
@@ -2310,7 +2541,7 @@ function startRagdollFromVelocity(velUE, reason, extra) {
 
 // GGGoat.StandUp first line clears mWasRagdollStartedByPlayer before its gates.
 // Jump and ToggleRagdoll call GGGoat.StandUp directly (consume/request gates).
-function ggGoatStandUp(consume) {
+function tryGoatStandUp(consume) {
   state.wasRagdollStartedByPlayer = false;
   const ctl = state.ragdollCtl;
   if (!ctl) return false;
@@ -2319,11 +2550,11 @@ function ggGoatStandUp(consume) {
 // GGPlayerInputGame exec StandUp (bound to W/A/S/D via GBA_Forward/Back/Left/Right):
 // refuses player-initiated ragdolls (mWasRagdollStartedByPlayer) and a 1.0 s combo
 // break, then calls GGGoat.StandUp() (whose gate still enforces min 1.0 s / speed).
-function baseStandUpExec() {
+function standUpFromMoveKeys() {
   if (!state.ragdollCtl) return false;
   if (state.wasRagdollStartedByPlayer) return false;
-  if ((state.pawnTime - state.comboBreakTime) <= 1.0) return false;
-  return ggGoatStandUp(false);
+  if ((state.pawnTime - state.ragdollExitTime) <= 1.0) return false;
+  return tryGoatStandUp(false);
 }
 function toggleRagdoll() {
   const g = state.goat;
@@ -2335,29 +2566,29 @@ function toggleRagdoll() {
       state.ragdollStart = { x: g.x, z: g.z };
       state.goatDisplacement = 0;
     }
-    // Manual launch follows the player's current look/facing (camera yaw);
-    // from standstill use at least walk speed forward instead of dropping in
-    // place, and add an upward hop. Existing higher velocity is preserved.
-    const lookX = Math.sin(state.camYaw), lookZ = Math.cos(state.camYaw);
-    const launchSpeed = Math.max(Math.hypot(g.vx || 0, g.vz || 0), RAGDOLL_LAUNCH_SPEED);
-    const lvx = lookX * launchSpeed, lvz = lookZ * launchSpeed;
-    const lvy = Math.max(g.vy || 0, RAGDOLL_LAUNCH_UP);
-    const velUE = [-lvx, -lvz, lvy];
+    // 1:1 GGGoat.PlayerStartRagdoll -> SetRagdoll(true) -> InitRagdoll():
+    // Keep the goat's EXACT current facing (g.yaw) and inherit its EXACT
+    // current linear velocity (vx, vy, vz) — ZERO invented upward or forward launch!
+    const fwdX = Math.sin(g.yaw), fwdZ = Math.cos(g.yaw);
+    const lvx = g.vx || 0;
+    const lvz = g.vz || 0;
+    const lvy = g.vy || 0;
+    // ueToThree([ux, uy, uz]) = (ux, uz, -uy) -> pass [lvx, -lvz, lvy] for app (lvx, lvy, lvz).
+    const velUE = [lvx, -lvz, lvy];
     const launchInfo = {
-      t: +performance.now().toFixed(1), facingYaw: +state.camYaw.toFixed(4),
-      look: [+lookX.toFixed(4), +lookZ.toFixed(4)],
+      t: +performance.now().toFixed(1), facingYaw: +g.yaw.toFixed(4),
+      look: [+fwdX.toFixed(4), +fwdZ.toFixed(4)],
       launchAppVel: [+lvx.toFixed(2), +lvy.toFixed(2), +lvz.toFixed(2)],
-      speed: +launchSpeed.toFixed(2), up: +lvy.toFixed(2),
+      speed: +Math.hypot(lvx, lvz).toFixed(2), up: +lvy.toFixed(2),
     };
     const ok = startRagdollFromVelocity(velUE, 'manual-facing-launch', { launch: launchInfo });
     if (ok) {
       state.ragdollLaunch = launchInfo;
-      g.yaw = state.camYaw;
       state.inputEvents.push({ type: 'ragdoll', t: performance.now() });
     }
   } else {
     // GGPlayerInputGame.ToggleRagdoll while ragdolled = GGGoat.StandUp() (gated)
-    const stood = ggGoatStandUp(false);
+    const stood = tryGoatStandUp(false);
     state.inputEvents.push({ type: 'ragdoll-standup-attempt', ok: !!stood, t: performance.now() });
   }
 }
@@ -2367,7 +2598,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'Space' && !e.repeat) {
     if (state.ragdollCtl && state.ragdollCtl.active) {
       // GGPlayerInputGame.Jump: while ragdolled on land -> GGGoat.StandUp() (consuming gate)
-      ggGoatStandUp(true);
+      tryGoatStandUp(true);
       state.inputEvents.push({ type: 'ragdoll-jump-attempt', active: state.ragdollCtl.active, t: performance.now() });
     } else {
       recordPerfectLandingAttempt(state.goat);
@@ -2377,7 +2608,7 @@ window.addEventListener('keydown', (e) => {
   if (!e.repeat && (e.code === 'KeyW' || e.code === 'KeyA' || e.code === 'KeyS' || e.code === 'KeyD') &&
       state.ragdollCtl && state.ragdollCtl.active) {
     // W/A/S/D bindings include exec StandUp (GBA_Forward/Back/Left/Right).
-    const stood = baseStandUpExec();
+    const stood = standUpFromMoveKeys();
     state.inputEvents.push({ type: 'ragdoll-wasd-standup', key: e.code, ok: !!stood, active: state.ragdollCtl.active, t: performance.now() });
   }
   state.keyDown.add(e.code);
@@ -2392,6 +2623,13 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyQ' && !e.repeat) {
     e.preventDefault();
     toggleRagdoll();
+  } else if (e.code === 'KeyG' && !e.repeat) {
+    if (state.appMode === 'board') startSwoopToGoat();
+    else if (state.appMode === 'goat') startSwoopToBoard();
+  } else if (e.code === 'Enter' && !e.repeat && state.appMode === 'board') {
+    startSwoopToGoat();
+  } else if (e.code === 'KeyF' && !e.repeat) {
+    triggerHeadbutt('key');
   } else if (e.code === 'KeyR' && !e.repeat) {
     state.inputEvents.push({ type: 'special-key', t: performance.now() });
   }
@@ -2407,9 +2645,15 @@ canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 && e.button !== 2) return;
   e.preventDefault();
+  ensureAudio();
+  if (state.appMode === 'board') {
+    const pad = pickBoardPad(e.clientX, e.clientY);
+    if (pad) togglePad(pad, 'board-click');
+    return;
+  }
+  if (state.appMode !== 'goat') return;
   drag = { x: e.clientX, y: e.clientY, dragged: false, id: e.pointerId };
   state.inputEvents.push({ type: 'pointerdown', t: performance.now() });
-  ensureAudio();
   try { canvas.setPointerCapture?.(e.pointerId); } catch {}
 });
 window.addEventListener('pointerup', (e) => { if (drag && (e.pointerId === undefined || e.pointerId === drag.id)) drag = null; });
@@ -2505,7 +2749,9 @@ function setupTouchControls() {
       e.preventDefault();
       ensureAudio();
       state.keyDown.add('Space');
-      if (!(state.ragdollCtl && state.ragdollCtl.active)) {
+      if (state.ragdollCtl && state.ragdollCtl.active) {
+        tryGoatStandUp(true);
+      } else {
         recordPerfectLandingAttempt(state.goat);
         if ((state.goat.grounded && state.goat.y <= 0.01) || state.goat.wallRun) state.jumpQueued = true;
       }
@@ -2536,7 +2782,7 @@ function setupTouchControls() {
     head.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       ensureAudio();
-      if (!state.ragdoll) state.headbuttUntil = performance.now() + 200;
+      triggerHeadbutt('touch');
       head.setAttribute('aria-pressed', 'true');
       head.classList.add('held');
       state.inputEvents.push({ type: 'touch-headbutt', t: performance.now() });
@@ -2606,7 +2852,7 @@ function goatPadOverlapFor(t) {
   if (ctl && ctl.active) {
     const root = ctl.rootBody();
     if (root) {
-      const x = -root.position.x, y = root.position.y, z = root.position.z;
+      const x = root.position.x, y = root.position.y, z = root.position.z;
       if (x + 25 >= t.minX && x - 25 <= t.maxX &&
           y + 46 >= t.minY && y - 46 <= t.maxY &&
           z + 25 >= t.minZ && z - 25 <= t.maxZ) return true;
@@ -2614,7 +2860,7 @@ function goatPadOverlapFor(t) {
     const bodies = ctl.bodies;
     for (let i = 0; i < bodies.length; i++) {
       const p = bodies[i].position;
-      const x = -p.x, y = p.y, z = p.z;
+      const x = p.x, y = p.y, z = p.z;
       if (x + 20 >= t.minX && x - 20 <= t.maxX &&
           y + 20 >= t.minY && y - 20 <= t.maxY &&
           z + 20 >= t.minZ && z - 20 <= t.maxZ) return true;
@@ -2682,20 +2928,29 @@ function updatePadTriggers() {
         // the pad on the floor.
         let downVy = 0;
         const root = state.ragdollCtl.rootBody();
-        if (root) { beforeVx = -root.velocity.x; beforeVy = root.velocity.y; beforeVz = root.velocity.z; }
+        if (root) { beforeVx = root.velocity.x; beforeVy = root.velocity.y; beforeVz = root.velocity.z; }
         const bodies = state.ragdollCtl.bodies || [];
         for (let bi = 0; bi < bodies.length; bi++) {
           const rb = bodies[bi];
           const p = rb.position, v = rb.velocity;
           if (!p || !v) continue;
           const vyl = v.y !== undefined ? v.y : v[1];
-          const x = -p.x, y = p.y, z = p.z;
+          const x = p.x, y = p.y, z = p.z;
           if (x + 20 >= t.minX && x - 20 <= t.maxX &&
               y + 20 >= t.minY && y - 20 <= t.maxY &&
               z + 20 >= t.minZ && z - 20 <= t.maxZ && vyl < downVy) downVy = vyl;
         }
         launch = downVy < -25;
-        if (launch) state.ragdollCtl.launch([0, 0, up]);
+        if (launch) {
+          state.ragdollCtl.launch([0, 0, up]);
+          // Add playful tumble spin on trampoline pad launch in ragdoll mode.
+          for (let bi = 0; bi < bodies.length; bi++) {
+            const b = bodies[bi];
+            b.angularVelocity.x += 3.5;
+            b.angularVelocity.y += 1.5;
+            b.angularVelocity.z -= 2.2;
+          }
+        }
         actor = 'ragdoll';
       } else {
         // Base-game GGTrampolineVolume contact launches only a falling/landing
@@ -2785,9 +3040,9 @@ function transformPoint(M, x, y, z, out) {
   return out;
 }
 
-// ---------- authentic world collision (cooked BodySetup OBBs + brush floor tris) ----------
-// Loaded from assets/collision.bin (built by tools/build_collision.mjs from
-// scene.bin actor matrices and cooked collision bodies.
+// ---------- world collision (cooked body boxes + rendered triangle surfaces) ----------
+// Loaded from assets/collision.bin, built by tools/build_collision.mjs from
+// the placed scene models.
 function parseCollision(ab) {
   const dv = new DataView(ab);
   const nTris = dv.getUint32(0, true), nBoxes = dv.getUint32(4, true);
@@ -3003,7 +3258,7 @@ function resolveWorldXZ(obj, feetY) {
       x += wnx * pen;
       z += wnz * pen;
       const wl = Math.hypot(wnx, wnz) || 1;
-      wallContactNote(c, obj, x, z, feetY, wnx / wl, wnz / wl, 0, o.y1, pen, 'box');
+      recordWallContact(c, obj, x, z, feetY, wnx / wl, wnz / wl, 0, o.y1, pen, 'box');
       state.collisionHits++;
       pushed = true;
     }
@@ -3070,7 +3325,7 @@ function resolveWorldXZ(obj, feetY) {
         pnx = dx / d; pnz = dz / d; pen = PAWN_RADIUS - d;
       }
       x += pnx * pen; z += pnz * pen;
-      wallContactNote(c, obj, x, z, feetY, pnx, pnz, Math.abs(nrm[ti*3+1]), tb[bi+4], pen, 'tri');
+      recordWallContact(c, obj, x, z, feetY, pnx, pnz, Math.abs(nrm[ti*3+1]), tb[bi+4], pen, 'tri');
       if (obj.vx !== undefined) {
         const vn = obj.vx * pnx + obj.vz * pnz;
         if (vn < 0) { obj.vx -= vn * pnx; obj.vz -= vn * pnz; }
@@ -3176,7 +3431,7 @@ function buildPropDraws(a, p, mesh) {
       normalTex: m.ntex ? (texByName[m.ntex] || null) : null,
       detailTex: m.dtex ? (texByName[m.dtex] || null) : null,
       normalScale: m.nuv || [1, 1], detailScale: m.duv || [3, 3],
-      authSun: env ? 1.0 : 0.0, env, vlm: !!vlmData, hasShadow: useSh,
+      receivesSun: env ? 1.0 : 0.0, env, vlm: !!vlmData, hasShadow: useSh,
       sunRel: a.sunRel !== undefined ? a.sunRel : 1.0,
       lighting: vlmData ? 'vlm' : (useLm ? 'lightmap' : 'basic'),
     });
@@ -3184,184 +3439,56 @@ function buildPropDraws(a, p, mesh) {
   return draws;
 }
 function initPhysicsProps(defs) {
-  // Dynamic bodies are the real Level_MMO_Launchpad prop actors mined by
-  // tools/build_authentic_props.py (paperboxes, papers, Thermos_02, Tools_Book_02)
-  // at their exact cooked transforms. No staged offsets/scales.
-  state.authenticPropActorIdx = new Set();
-  physicsProps = (defs || []).map((d) => {
-    const mesh = scene.meshes[d.mesh];
-    if (!mesh || !d.model) return null;
-    let matchedActor = null;
-    for (let ai = 0; ai < scene.header.actors.length; ai++) {
-      const ha = scene.header.actors[ai];
-      if (ha.mesh !== d.mesh) continue;
-      let same = true;
-      for (let k = 0; k < 16; k++) {
-        if (Math.abs(ha.model[k] - d.model[k]) > 1e-3) { same = false; break; }
-      }
-      if (same) { matchedActor = ha; state.authenticPropActorIdx.add(ai); break; }
-    }
-    const bb = meshBBox(mesh);
-    const M = d.model;
-    let mnx = 1e9, mny = 1e9, mnz = 1e9, mxx = -1e9, mxy = -1e9, mxz = -1e9;
-    for (let ci = 0; ci < 8; ci++) {
-      const x = ci & 1 ? bb[3] : bb[0], y = ci & 2 ? bb[4] : bb[1], z = ci & 4 ? bb[5] : bb[2];
-      const wx = M[0]*x + M[4]*y + M[8]*z + M[12];
-      const wy = M[1]*x + M[5]*y + M[9]*z + M[13];
-      const wz = M[2]*x + M[6]*y + M[10]*z + M[14];
-      if (wx < mnx) mnx = wx; if (wx > mxx) mxx = wx;
-      if (wy < mny) mny = wy; if (wy > mxy) mxy = wy;
-      if (wz < mnz) mnz = wz; if (wz > mxz) mxz = wz;
-    }
-    const cx = (mnx + mxx) / 2, cy = (mny + mxy) / 2, cz = (mnz + mxz) / 2;
-    const sizeY = mxy - mny;
-    const r = Math.max(40, Math.min(2500, Math.max(mxx - mnx, mxz - mnz) * 0.42));
-    const m = d.mats || {};
-    // Keep the exact authored world transform. The cooked desk props intersect
-    // Desk_01 by ~20 u in the authored map; never pop them upward on init. Only
-    // lower restY if a real support sits below the authored base.
-    const sup = querySupport(cx, cz, mny + 40, 30);
-    const nearSup = sup !== null && Math.abs(sup - mny) <= 400;
-    const restY = nearSup ? Math.min(cy, sup + sizeY / 2) : cy;
-    const tex = m.tex ? ((textures.byName || {})[m.tex] || textures[m.tex] || null) : null;
-    const prop = {
-      sourceExport: d.sourceExport, meshName: d.mesh, mesh, model: new Float32Array(M),
-      tex, color: m.color || [1, 1, 1], uvScale: m.uvs || [1, 1],
-      specColor: m.sc || [0, 0, 0], specPow: m.sp !== undefined ? m.sp : 15.0,
-      baseX: cx, baseY: cy, baseZ: cz, x: cx, y: restY, z: cz,
-      restY, r, halfH: sizeY / 2,
-      vx: 0, vy: 0, vz: 0, ang: 0, angVel: 0, awake: false,
-      draws: buildPropDraws(matchedActor, { tex, color: m.color || [1, 1, 1], uvScale: m.uvs || [1, 1], specColor: m.sc || [0, 0, 0], specPow: m.sp !== undefined ? m.sp : 15.0 }, mesh),
-    };
-    return prop;
-  }).filter(Boolean);
-  state.physicsBodies = physicsProps.length;
-  state.authoredPhysicsProps = physicsProps.map(p => ({
-    sourceExport: p.sourceExport, mesh: p.meshName,
-    authoredCenter: [+p.baseX.toFixed(3), +p.baseY.toFixed(3), +p.baseZ.toFixed(3)],
-    radius: +p.r.toFixed(2), restY: +p.restY.toFixed(3), hasTexture: !!p.tex,
-    lighting: p.draws && p.draws[0] ? p.draws[0].lighting : null,
-    drawCount: p.draws ? p.draws.length : 0,
-  }));
+  // Desk objects (paperboxes, papers, Thermos_02, Tools_Book_02) are giant
+  // static room props in this level and must not spin or move when the goat
+  // walks near them. Leave them rendered statically in the scene.
+  state.authoredPropActorIdx = new Set();
+  physicsProps = [];
+  state.physicsBodies = 0;
+  state.authoredPhysicsProps = [];
 }
 function updatePhysics(dt) {
-  const g = state.goat;
-  const gx = g.x, gy = state.groundY + g.y + 55, gz = g.z;
-  const goatR = state.ragdoll ? 90 : 120;
-  for (let pi = 0, pn = physicsProps.length; pi < pn; pi++) {
-    const p = physicsProps[pi];
-    const dx = p.x - gx, dy = p.y - gy, dz = p.z - gz;
-    const dist = Math.hypot(dx, dy, dz);
-    const rr = p.r + goatR;
-    if (dist < rr + 80) p.awake = true;
-    if (p.awake) {
-      p.vy -= 1750 * dt;
-      p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
-      p.ang += p.angVel * dt;
-      if (p.y < p.restY) {
-        p.y = p.restY;
-        if (Math.abs(p.vy) > 120) p.vy = -p.vy * 0.42; else p.vy = 0;
-        p.vx *= 0.86; p.vz *= 0.86; p.angVel *= 0.88;
-      }
-    }
-    // goat body pushes collidable authentic props
-    if (dist < rr && dist > 1e-3) {
-      p.awake = true;
-      const nx = dx / dist, ny = dy / dist, nz = dz / dist;
-      const push = (rr - dist) * 0.8;
-      p.x += nx * push; p.z += nz * push;
-      p.vx += nx * 240 + (state.ragdoll ? (g.vx || 0) * 0.25 : 60);
-      p.vz += nz * 240 + (state.ragdoll ? (g.vz || 0) * 0.25 : 60);
-      p.vy += Math.abs(ny) * 80 + 60;
-      p.angVel += 2.4;
-    }
-  }
-  // prop-prop collisions (authentic dynamic bodies only)
-  for (let i = 0; i < physicsProps.length; i++) {
-    for (let j = i + 1; j < physicsProps.length; j++) {
-      const a = physicsProps[i], b = physicsProps[j];
-      if (!a.awake && !b.awake) continue;
-      const dx = b.x - a.x, dz = b.z - a.z, dy = b.y - a.y;
-      const d = Math.hypot(dx, dy, dz), rr = a.r + b.r;
-      if (d < rr && d > 1e-3) {
-        a.awake = b.awake = true;
-        const push = (rr - d) * 0.5, nx = dx / d, nz = dz / d;
-        a.x -= nx * push; a.z -= nz * push; b.x += nx * push; b.z += nz * push;
-        a.vx -= nx * 120; a.vz -= nz * 120; b.vx += nx * 120; b.vz += nz * 120;
-        a.angVel += 1.2; b.angVel -= 1.2;
-      }
-    }
-  }
+  // No movable desk props to simulate.
 }
-// Base-game movement / jump constants mined from the live Level_MMO_Launchpad
-// pawn (repo/docs/evidence/core-movement/values.txt, dashboard/3d/player-data.json):
-// JumpZ 650 (both GGGoatMMO pawns), WorldGravityZ -750, GroundSpeed /
-// mWalkSpeed 500, mSprintSpeed 1200, AccelRate 1175, mReverseAccelRate 425,
-// AirControl 0.4 (air accel 470), AirSpeed 2000, GroundFriction 8,
-// SlowVelocity 10, TerminalVelocity 4000.
-// Realized pawn gravity is 2 x GetGravityZ() = 1500 u/s^2: UE3 APawn::physFalling
-// recomputes stored velocity as (Location-OldLocation)/timeTick (the sub-step
-// AVERAGE) then 2*avg - OldVelocity, doubling each gravity increment on both
-// rises and falls (goatpad/repo/docs/evidence/core-movement/gravity-2026-09-27/
-// README.md: live slope -1494.6 at WorldGravityZ -750, -758 at -375, rising
-// -1503/-1497, position-derived fall from rest ~-1500, 60 FPS verified).
-// Native jump arc from JumpZ 650: apex 650^2/(2*1500)=140.83 u, air time
-// 2*650/1500=0.8667 s. PhysX rigid bodies (ragdoll/props) use RBGravityZ once
-// per step (-750) and are NOT doubled.
+// authored movement and jump constants: JumpZ 650, WorldGravityZ -750,
+// walk 500, sprint 1200, accel 1175, reverse accel 425, AirControl 0.4,
+// AirSpeed 2000, ground friction 8, slow velocity 10, terminal 4000.
+// realized pawn gravity is 2 x GetGravityZ() = 1500 u/s^2: UE3 APawn::physFalling
+// recomputes stored velocity from the sub-step average and doubles each gravity
+// increment on both rises and falls. jump apex 650^2/(2*1500)=140.83 u, air
+// time 0.8667 s. physx rigid bodies (ragdoll) use RBGravityZ once per step (-750).
 const JUMP_Z = 650, GRAVITY_Z = 750, PAWN_GRAVITY_Z = 2 * GRAVITY_Z, TERMINAL_VELOCITY = 4000;
-// Live native Level_MMO_Launchpad pawn (getall GGGoatMMO): MaxMultiJump=0,
-// MultiJumpRemaining=0, MultiJumpBoost=100, mDoubleJumpThreshold=500. The
-// GGGoat.DoDoubleJump mechanic exists in script but is disabled on this pawn
-// (CanDoubleJump requires MultiJumpRemaining>0), so Space is single-jump only.
+// the Launchpad pawn disables multi-jump (MultiJumpRemaining=0), so Space is
+// single-jump only.
 const MAX_MULTI_JUMP = 0, MULTI_JUMP_BOOST = 100, DOUBLE_JUMP_THRESHOLD = 500;
 const WALK_SPEED = 500, SPRINT_SPEED = 1200, GROUND_ACCEL = 1175, REVERSE_ACCEL = 425;
 const AIR_CONTROL = 0.4, AIR_ACCEL = GROUND_ACCEL * AIR_CONTROL, AIR_SPEED = 2000;
 const GROUND_FRICTION = 8, SLOW_VELOCITY = 10;
-// Base-game wall run constants mined from shipped defaults (Dashboard 3d/goat.meta.json
-// source package GoatGame.u Default__GGGoat / Default__Pawn):
-//   GGGoat: mCanWallRun=true, mTresholdWallRunDot=0, mWallRunSpeed=750,
-//           mWallJumpZ=1000, mMinWallRunZ=-100
-//   Pawn:   mMaxRunnableWallZ=0.8, mMinRunnableWallZ=-0.1, mMaxWallRunDot=0.25,
-//           mWallRunZ=300, mWallRunBoostZ=200, mMaxStepOverWallBump=20,
-//           mMinStepOverWallDot=0.707
-// Goat_AnimTree export 15397: PHYS_WallRun branch is AnimNodeAimOffset
-// "WallRunLeanNode" (object 15151) whose Input is the looping `Sprint` sequence
-// (export 22823), NOT the 2-frame WallRunUp/Down/L/R sequences (which are not
-// wired into the tree); GGGoat.UpdateWallRunLean drives Aim from
-// pawnForward/pawnLeft dot Normal2D(Floor): Aim=(wallLeftDot, -wallForwardDot),
-// clamped Aim.Y>=0 when !mCanWallWalk. Landing clears mReadyToWallRun; bounce
-// sets it true. We set it on DoJump so wall running triggers from a jump into a
-// wall, and exit on wall loss/top/timeout or Space wall-jump (mWallJumpZ 1000).
+// authored wall-run defaults: run speed 750, wall jump Z 1000, min wall-run Z
+// -100, wall-run Z 300, boost Z 200, max wall normal Z 0.8, min normal Z -0.1,
+// max wall-run dot 0.25. the wall-run animation uses the looping Sprint sequence
+// leaning via wall-normal dots; landing clears ready-to-wall-run and jumping
+// arms it so wall running starts on contact and exits on loss, top-out, timeout,
+// or Space wall-jump.
 const WALLRUN = {
   minNormalZ: -0.1, maxNormalZ: 0.8,
   minWallRunZ: -100, maxWallRunDot: 0.25, thresholdWallRunDot: 0,
   runSpeed: 750, wallRunZ: 300, wallRunBoostZ: 200, wallJumpZ: 1000,
   maxTime: 2.5, minApproach: 90, cooldown: 0.12,
 };
-// Mined from the shipped script text (GoatGame/Content/Script/GoatGame.u):
-// GGPlayerControllerGame.UpdateRotation turns the pawn with
-// RInterpTo(Rotation, yaw, deltaTime, mPawnTurnInterpSpeed) where cooked
-// Default__GGPawnBase mPawnTurnInterpSpeed = 5.0 (same for the non-flying goat
-// on ground and in air). RInterpTo = Current + (Target-Current)*min(1, dt*5),
-// i.e. 8.3% of the remaining angle per 60 Hz frame, never a single-frame snap.
-// GGGoat.UpdateGroundSpeed decays the forward speed cap from sprint 1200 back
-// to walk 500 with FInterpTo(..., mDecelerateInterpSpeed = 10) and snaps < 1.
+// pawn turn interpolation follows RInterpTo with speed 5.0 (current + (target -
+// current) * min(1, dt * 5)). forward speed decays from sprint 1200 back to
+// walk 500 with FInterpTo speed 10 and snaps below 1.
 const PAWN_TURN_INTERP_SPEED = 5.0;
 const GROUND_DECEL_INTERP_SPEED = 10.0;
-// Mined GGGoat landing/wall impact rules (dashboard/3d/goat-ragdoll.json rules,
-// ragdoll.js canLandWithCurrentRotation/shouldRagdollOnLanding, player.js
-// recordPerfectLandingAttempt/completedPerfectLanding):
-//   ragdollLandSpeed 1780, ragdollCollisionSpeed 850, perfectLandingJumpTime 0.2 s,
-//   allowedGroundImpactUpDot 0.95, walkableFloorZ 0.6, allowRagdollDelay 0.1 s.
-// Landing: orientation fails if horizontal speed > 700 and pawn forward faces
-// > 60 deg away from the camera view (NoZDot < 0.5); else speed > 1780 ragdolls
-// unless a jump input while falling (vy < 0) occurred < 0.2 s before impact.
+// landing impact rules: orientation fails if horizontal speed > 700 and the
+// forward axis faces > 60 deg away from the camera; otherwise speed > 1780
+// ragdolls unless a jump press while falling occurred < 0.2 s before impact.
 const RAGDOLL_LAND_SPEED = 1780, PERFECT_LANDING_JUMP_TIME = 0.20000000298023224;
-// manual ragdoll launch ($Q / touch button) leaves
-// the goat along its current look/facing direction, even from standstill, with
-// an upward hop; WASD/touch then steer the airborne rigid body with the pawn's
-// authored AirControl acceleration (1175 * 0.4 = 470 u/s^2). Auto impact
-// ragdolls still inherit the pre-impact velocity exactly (GGGoat.Landed).
+// manual ragdoll launch ($Q / touch button) leaves along the current look
+// direction even from standstill with an upward hop; WASD/touch steer the
+// airborne body with air-control acceleration. auto impact ragdolls inherit the
+// pre-impact velocity.
 const RAGDOLL_LAUNCH_SPEED = 500, RAGDOLL_LAUNCH_UP = 260;
 const RAGDOLL_AIR_CONTROL_ACCEL = GROUND_ACCEL * AIR_CONTROL;
 function recordPerfectLandingAttempt(g) {
@@ -3411,11 +3538,36 @@ function brakeGroundVelocity(vx, vz, dt) {
 // PreLandTime 0.1 s with the published *1.5 look-ahead; ChildBlendTimes
 // [Up/Jump 0.1, Down/JumpIdle 1.0, PreLand 0.1, Land 0.1]; Land clip 0.3333 s.
 const PRELAND_TIME = 0.10000000149011612, PRELAND_LOOKAHEAD = 1.5;
-const FALL_BLEND = { Jump: 0.1, JumpIdle: 1.0, PreLand: 0.1, Land: 0.1, Falling: 0.2 };
+const FALL_BLEND = { Jump: 0.1, JumpIdle: 1.0, PreLand: 0.1, Land: 0.1, Falling: 0.2, Ram: 0.1 };
+const HEADBUTT_DURATION = 0.5067;
+const HEADBUTT_HIT_AT = 0.16;
+const HEADBUTT_IMPULSE = 800;
+function triggerHeadbutt(source) {
+  if (state.ragdoll || (state.ragdollCtl && state.ragdollCtl.active)) return false;
+  if (state.headbuttRemain > 0) return false;
+  state.headbuttRemain = HEADBUTT_DURATION;
+  state.headbuttHitDone = false;
+  state.inputEvents.push({ type: 'headbutt', source: source || 'touch', t: performance.now() });
+  return true;
+}
+function performHeadbuttImpact() {
+  const g = state.goat;
+  const fx = Math.sin(g.yaw), fz = Math.cos(g.yaw);
+  const hx = g.x + fx * 55, hz = g.z + fz * 55, hy = state.groundY + g.y + 65;
+  for (let i = 0; i < physicsProps.length; i++) {
+    const p = physicsProps[i];
+    const dx = p.x - hx, dy = p.y - hy, dz = p.z - hz;
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist < (p.r || 30) + 140) {
+      p.vx = (p.vx || 0) + fx * HEADBUTT_IMPULSE;
+      p.vz = (p.vz || 0) + fz * HEADBUTT_IMPULSE;
+      p.vy = (p.vy || 0) + 320;
+    }
+  }
+}
 const LAND_HOLD = 0.3333333432674408;
-// GGGoat long-descent override (mined from goatpad/repo/3d/goat-fall.js):
-// after 1.5 s airborne while descending, the looping authored `Falling` clip
-// replaces JumpIdle with a 0.2 s crossfade until landing is imminent.
+// after 1.5 s airborne while descending, the looping `Falling` clip replaces
+// JumpIdle with a 0.2 s crossfade until landing is imminent.
 const FREE_FALL_SECONDS = 1.5, FREE_FALL_CLIP = 'Falling';
 function setGoatClip(g, clip, now) {
   if (g.clip !== clip) {
@@ -3424,13 +3576,10 @@ function setGoatClip(g, clip, now) {
   }
   g.clip = clip;
 }
-// Wall-run orientation : the previous render
-// only applied a small logarithmic roll/pitch on top of upright yaw, so the
-// goat never rotated onto the wall face. Build an explicit orthonormal body
-// basis instead: body-up aligns with the contact wall normal (away from the
-// wall), body-forward follows travel projected onto the wall plane (horizontal
-// tangent along the wall + vertical climb), body-right = forward x up. Blend
-// in/out smoothly so enter, top-out, wall-jump, landing and ragdoll cleanup
+// wall-run orientation builds an orthonormal body basis: body-up aligns with
+// the contact wall normal (away from the wall), body-forward follows travel
+// projected onto the wall plane (tangent + vertical climb), body-right =
+// forward x up, blended in/out for enter, top-out, wall-jump, landing and exit.
 // do not snap; ragdoll clears the wall basis immediately.
 function updateWallRunBasis(g, dt) {
   const wb = g.wallBasis;
@@ -3497,7 +3646,258 @@ function resetWallBasis(g) {
   wb.fx = Math.sin(g.yaw || 0); wb.fy = 0; wb.fz = Math.cos(g.yaw || 0);
   wb.rx = -wb.fz; wb.ry = 0; wb.rz = wb.fx;
 }
+// ---------- Launchpad overhead soundboard mode + smooth GTA-style swoop ----------
+const BOARD_CENTER = [13380, 32, 16968];
+const BOARD_UP = [-1, 0, 0]; // aligns MELODY / FX / GOAT SOUL labels right-side-up
+// Exact world position of the circular Coffee Stain logo printed on the
+// bottom-right bezel of GoatPad_Base (UV u=0.916, v_img=0.964).
+const BOARD_LOGO_POS = [16116.7, 25, 14618.3];
+const BOARD_LOGO_RADIUS = 132.4;
+// Authentic cooked PlayerStart_2 height from Level_MMO_Launchpad.goat (spawn.js).
+const PLAYER_START_Y = 10391.7236328125;
+
+function computeBoardCamera(w, h, outEye, outTarget, outUp) {
+  const aspect = w / Math.max(1, h);
+  const vfov = state.vfov;
+  const hfov = 2 * Math.atan(Math.tan(vfov * 0.5) * aspect);
+  // With up = (-1,0,0), X runs vertically (span ~6400 incl. Thermos) and Z runs horizontally (~5800).
+  const spanV = 6750, spanH = 5950;
+  const needH = Math.max(
+    (spanV * 0.54) / Math.tan(vfov * 0.5),
+    (spanH * 0.54) / Math.tan(hfov * 0.5)
+  );
+  // Slight 5 deg tilt so 3D keycap bevels and glowing depth read subtly.
+  outTarget[0] = BOARD_CENTER[0];
+  outTarget[1] = BOARD_CENTER[1];
+  outTarget[2] = BOARD_CENTER[2];
+  outEye[0] = BOARD_CENTER[0] + needH * 0.085;
+  outEye[1] = BOARD_CENTER[1] + needH;
+  outEye[2] = BOARD_CENTER[2];
+  outUp[0] = BOARD_UP[0]; outUp[1] = BOARD_UP[1]; outUp[2] = BOARD_UP[2];
+}
+
+// Convert a camera pose (eye, target, up) into a unit camera-to-world quaternion
+// so swoop transitions SLERP orientation cleanly with zero gimbal roll or snap.
+function basisToQuat(eye, target, up) {
+  let bx = eye[0] - target[0], by = eye[1] - target[1], bz = eye[2] - target[2];
+  const bl = Math.hypot(bx, by, bz) || 1; bx /= bl; by /= bl; bz /= bl;
+  let rx = up[1] * bz - up[2] * by, ry = up[2] * bx - up[0] * bz, rz = up[0] * by - up[1] * bx;
+  let rl = Math.hypot(rx, ry, rz);
+  if (rl < 1e-6) {
+    rx = -bz; ry = 0; rz = bx; rl = Math.hypot(rx, ry, rz) || 1;
+  }
+  rx /= rl; ry /= rl; rz /= rl;
+  const ux = by * rz - bz * ry, uy = bz * rx - bx * rz, uz = bx * ry - by * rx;
+  // Rotation matrix columns: [R, up, B]
+  const m00 = rx, m01 = ux, m02 = bx;
+  const m10 = ry, m11 = uy, m12 = by;
+  const m20 = rz, m21 = uz, m22 = bz;
+  const tr = m00 + m11 + m22;
+  let qx, qy, qz, qw;
+  if (tr > 0) {
+    const s = Math.sqrt(tr + 1) * 2;
+    qw = 0.25 * s; qx = (m21 - m12) / s; qy = (m02 - m20) / s; qz = (m10 - m01) / s;
+  } else if (m00 > m11 && m00 > m22) {
+    const s = Math.sqrt(1 + m00 - m11 - m22) * 2;
+    qw = (m21 - m12) / s; qx = 0.25 * s; qy = (m01 + m10) / s; qz = (m02 + m20) / s;
+  } else if (m11 > m22) {
+    const s = Math.sqrt(1 + m11 - m00 - m22) * 2;
+    qw = (m02 - m20) / s; qx = (m01 + m10) / s; qy = 0.25 * s; qz = (m12 + m21) / s;
+  } else {
+    const s = Math.sqrt(1 + m22 - m00 - m11) * 2;
+    qw = (m10 - m01) / s; qx = (m02 + m20) / s; qy = (m12 + m21) / s; qz = 0.25 * s;
+  }
+  const ql = Math.hypot(qx, qy, qz, qw) || 1;
+  return [qx / ql, qy / ql, qz / ql, qw / ql];
+}
+
+function quatSlerp(a, b, t) {
+  let bx = b[0], by = b[1], bz = b[2], bw = b[3];
+  let dot = a[0] * bx + a[1] * by + a[2] * bz + a[3] * bw;
+  if (dot < 0) { dot = -dot; bx = -bx; by = -by; bz = -bz; bw = -bw; }
+  if (dot > 0.9995) {
+    const x = a[0] + t * (bx - a[0]), y = a[1] + t * (by - a[1]);
+    const z = a[2] + t * (bz - a[2]), w = a[3] + t * (bw - a[3]);
+    const l = Math.hypot(x, y, z, w) || 1;
+    return [x / l, y / l, z / l, w / l];
+  }
+  const theta0 = Math.acos(Math.max(-1, Math.min(1, dot)));
+  const sin0 = Math.sin(theta0);
+  const s0 = Math.sin((1 - t) * theta0) / sin0;
+  const s1 = Math.sin(t * theta0) / sin0;
+  return [s0 * a[0] + s1 * bx, s0 * a[1] + s1 * by, s0 * a[2] + s1 * bz, s0 * a[3] + s1 * bw];
+}
+
+function quatToForwardUp(q, outFwd, outUp) {
+  const x = q[0], y = q[1], z = q[2], w = q[3];
+  // Column 1 = U, Column 2 = B => forward = -B
+  outUp[0] = 2 * (x * y - w * z);
+  outUp[1] = 1 - 2 * (x * x + z * z);
+  outUp[2] = 2 * (y * z + w * x);
+  outFwd[0] = -2 * (x * z + w * y);
+  outFwd[1] = -2 * (y * z - w * x);
+  outFwd[2] = -(1 - 2 * (x * x + y * y));
+}
+
+function projectBoardGoatBadge(vp, eye) {
+  const badge = document.getElementById('boardGoatBadge');
+  if (!badge) return;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const projPt = (px, py, pz) => {
+    const rx = px - eye[0], ry = py - eye[1], rz = pz - eye[2];
+    const cx = vp[0] * rx + vp[4] * ry + vp[8] * rz + vp[12];
+    const cy = vp[1] * rx + vp[5] * ry + vp[9] * rz + vp[13];
+    const cw = vp[3] * rx + vp[7] * ry + vp[11] * rz + vp[15];
+    if (cw <= 1e-4) return null;
+    return [(cx / cw * 0.5 + 0.5) * rect.width + rect.left, (0.5 - cy / cw * 0.5) * rect.height + rect.top];
+  };
+  const c = projPt(BOARD_LOGO_POS[0], BOARD_LOGO_POS[1], BOARD_LOGO_POS[2]);
+  const e = projPt(BOARD_LOGO_POS[0], BOARD_LOGO_POS[1], BOARD_LOGO_POS[2] + BOARD_LOGO_RADIUS);
+  if (!c || !e) return;
+  const d = Math.max(22, Math.min(64, Math.hypot(e[0] - c[0], e[1] - c[1]) * 2.0));
+  badge.style.left = c[0].toFixed(1) + 'px';
+  badge.style.top = c[1].toFixed(1) + 'px';
+  badge.style.width = d.toFixed(1) + 'px';
+  badge.style.height = d.toFixed(1) + 'px';
+}
+
+function pickBoardPad(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+  const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
+  const eye = [0, 0, 0], target = [0, 0, 0], upRef = [0, 0, 0];
+  computeBoardCamera(rect.width, rect.height, eye, target, upRef);
+  let fx = target[0] - eye[0], fy = target[1] - eye[1], fz = target[2] - eye[2];
+  const fl = Math.hypot(fx, fy, fz) || 1; fx /= fl; fy /= fl; fz /= fl;
+  let rx = fy * upRef[2] - fz * upRef[1], ry = fz * upRef[0] - fx * upRef[2], rz = fx * upRef[1] - fy * upRef[0];
+  const rl = Math.hypot(rx, ry, rz) || 1; rx /= rl; ry /= rl; rz /= rl;
+  const ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
+  const tanY = Math.tan(state.vfov * 0.5);
+  const tanX = tanY * (rect.width / rect.height);
+  const dx = fx + rx * ndcX * tanX + ux * ndcY * tanY;
+  const dy = fy + ry * ndcX * tanX + uy * ndcY * tanY;
+  const dz = fz + rz * ndcX * tanX + uz * ndcY * tanY;
+  if (Math.abs(dy) < 1e-6) return null;
+  const t = (38.0 - eye[1]) / dy;
+  if (t <= 0) return null;
+  return findPadAt(eye[0] + dx * t, eye[2] + dz * t);
+}
+
+function syncModeUI() {
+  document.body.dataset.mode = state.appMode;
+}
+
+function startSwoopToGoat() {
+  if (state.appMode !== 'board') return;
+  ensureAudio();
+  const sw = state.swoop;
+  computeBoardCamera(canvas.width || window.innerWidth, canvas.height || window.innerHeight, sw.fromEye, sw.fromTarget, sw.fromUp);
+  sw.fromQuat = basisToQuat(sw.fromEye, sw.fromTarget, sw.fromUp);
+  sw.active = true;
+  sw.dir = 'in';
+  sw.t = 0;
+  sw.dur = 1.45;
+  sw.released = false;
+  // Spawn goat at the authentic cooked PlayerStart_2 sky-drop height (y = 10391.7)
+  if (state.ragdollCtl) state.ragdollCtl.abort();
+  state.ragdoll = false;
+  const g = state.goat;
+  g.x = scene && scene.header && scene.header.spawn ? scene.header.spawn[0] : 14321.0859375;
+  g.z = scene && scene.header && scene.header.spawn ? scene.header.spawn[1] : 15374.7109375;
+  state.supportTop = 24.295242309570312;
+  state.groundY = 35.8;
+  g.y = PLAYER_START_Y - state.groundY;
+  g.vx = 0; g.vz = 0; g.vy = 0;
+  g.grounded = false; g.wallRun = false; g.wrTime = 0; g.readyToWallRun = true;
+  g.onPad = null;
+  g.yaw = CAM_DEFAULT_YAW;
+  g.clip = 'JumpIdle';
+  resetWallBasis(g);
+  state.fallState = 'falling'; state.fallAirElapsed = 0; state.landRemain = 0;
+  state.camYaw = CAM_DEFAULT_YAW;
+  state.camPitch = CAM_DEFAULT_PITCH;
+  state.camDist = CAM_DEFAULT_DIST;
+  const goalTarget = [g.x, state.groundY + g.y + state.camTargetYOff, g.z];
+  const cp = Math.cos(state.camPitch), sp = Math.sin(state.camPitch);
+  const fx = Math.sin(state.camYaw) * cp, fy = sp, fz = Math.cos(state.camYaw) * cp;
+  sw.goalEye = [
+    goalTarget[0] - fx * state.camDist,
+    goalTarget[1] - fy * state.camDist,
+    goalTarget[2] - fz * state.camDist,
+  ];
+  sw.goalQuat = basisToQuat(sw.goalEye, goalTarget, UP);
+  state.appMode = 'swoop-in';
+  syncModeUI();
+}
+
+function startSwoopToBoard() {
+  if (state.appMode !== 'goat') return;
+  const sw = state.swoop;
+  const lc = state.lastCamera;
+  sw.fromEye[0] = lc ? lc.eye[0] : camEye[0];
+  sw.fromEye[1] = lc ? lc.eye[1] : camEye[1];
+  sw.fromEye[2] = lc ? lc.eye[2] : camEye[2];
+  sw.fromTarget[0] = lc ? lc.target[0] : camTarget[0];
+  sw.fromTarget[1] = lc ? lc.target[1] : camTarget[1];
+  sw.fromTarget[2] = lc ? lc.target[2] : camTarget[2];
+  sw.fromUp[0] = 0; sw.fromUp[1] = 1; sw.fromUp[2] = 0;
+  sw.fromQuat = basisToQuat(sw.fromEye, sw.fromTarget, sw.fromUp);
+  sw.active = true;
+  sw.dir = 'out';
+  sw.t = 0;
+  sw.dur = 1.25;
+  sw.released = false;
+  state.keyDown.clear();
+  state.appMode = 'swoop-out';
+  syncModeUI();
+}
+
+function setupModeSwitchButton() {
+  syncModeUI();
+  const badge = document.getElementById('boardGoatBadge');
+  if (badge) {
+    badge.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.appMode === 'board') startSwoopToGoat();
+    });
+  }
+  const btn = document.getElementById('modeSwitchBtn');
+  if (btn) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.appMode === 'goat') startSwoopToBoard();
+    });
+  }
+}
+
 function updateGame(dt) {
+  // Keep visual thermos beat clock ticking in board and swoop modes while goat is held.
+  if (state.appMode === 'board' || state.appMode === 'swoop-in' || state.appMode === 'swoop-out') {
+    const now = performance.now();
+    const BEAT_MS = 870.0000047683716;
+    const stepIdx = Math.floor(Math.max(0, now - state.transportStart) / BEAT_MS);
+    if (stepIdx !== state.transportStepIdx) {
+      state.transportStepIdx = stepIdx;
+      state.beats = stepIdx + 1;
+      state.beatPulse = 1.0;
+      state.thermosStep = ((stepIdx % 8) + 8) % 8;
+      state.thermosCycle = Math.floor(stepIdx / 8);
+      state.transportLog.push({ step: state.thermosStep + 1, cycle: state.thermosCycle, t: +now.toFixed(1) });
+      if (state.transportLog.length > 128) state.transportLog.shift();
+    }
+    state.beatPulse = Math.max(0, state.beatPulse - dt * 3.2);
+    if (state.swoop.active) {
+      state.swoop.t += dt / state.swoop.dur;
+      if (state.swoop.t >= 1) {
+        state.swoop.active = false;
+        state.appMode = state.swoop.dir === 'in' ? 'goat' : 'board';
+        syncModeUI();
+      }
+    }
+    return;
+  }
   const g = state.goat;
   state.pawnTime += dt;
   state.airRefine.active = false;
@@ -3516,7 +3916,8 @@ function updateGame(dt) {
     if (state.keyDown.has('KeyD') || state.keyDown.has('ArrowRight')) mx += 1;
     if (state.keyDown.has('KeyA') || state.keyDown.has('ArrowLeft')) mx -= 1;
     if (state.touch.magnitude > 0) { mx += state.touch.right; mz += state.touch.forward; }
-    const sprint = state.keyDown.has('ShiftLeft') || state.keyDown.has('ShiftRight');
+    // GGPlayerInputGame.PreProcessInput: gamepad/mobile stick > 90% auto-sprints.
+    const sprint = state.keyDown.has('ShiftLeft') || state.keyDown.has('ShiftRight') || state.touch.magnitude > 0.9;
     // GGGoat.UpdateGroundSpeed: forward speed cap moves to sprint/walk
     // immediately on request, and decays from a higher cap with FInterpTo at
     // mDecelerateInterpSpeed 10 (snapping when within 1 unit).
@@ -3547,7 +3948,7 @@ function updateGame(dt) {
       const nx = g.wrNx, nz = g.wrNz;
       g.wallRun = false;
       g.wrTime = 0;
-      g.readyToWallRun = false;
+      g.readyToWallRun = true;
       state.wallRunCooldown = WALLRUN.cooldown;
       g.vy = WALLRUN.wallJumpZ;
       g.vx = g.vx * 0.25 + nx * WALLRUN.runSpeed * 0.6;
@@ -3558,9 +3959,9 @@ function updateGame(dt) {
       if (state.wallRunEvents.length > 64) state.wallRunEvents.shift();
     }
     if (g.wallRun) {
-      // PHYS_WallRun: stay glued to the wall with a small inward probe, climb at
-      // mWallRunZ (+ mWallRunBoostZ while holding toward the wall), and carry
-      // tangential motion capped at mWallRunSpeed 750.
+      // PHYS_WallRun: stay glued to the wall with a small inward probe, carry
+      // tangential motion capped at mWallRunSpeed 750, and arc vertically from
+      // mWallRunZ+mWallRunBoostZ (500) down to mMinWallRunZ (-100).
       const nx = g.wrNx, nz = g.wrNz;
       const tx = -nz, tz = nx;
       const inputIntoWall = mag > 0 ? -(dx * nx + dz * nz) : 0;
@@ -3570,7 +3971,8 @@ function updateGame(dt) {
       tanV = Math.max(-WALLRUN.runSpeed, Math.min(WALLRUN.runSpeed, tanV));
       g.vx = tx * tanV - nx * 110;
       g.vz = tz * tanV - nz * 110;
-      g.vy = WALLRUN.wallRunZ + (inputIntoWall > 0.05 ? WALLRUN.wallRunBoostZ : 0);
+      const wrGrav = inputIntoWall > 0.05 ? 420 : 750;
+      g.vy = Math.max(WALLRUN.minWallRunZ - 20, g.vy - wrGrav * dt);
       g.wrTime += dt;
     } else if (!airborne) {
       // APawn::physWalking -> CalcVelocity, ported from repo/3d/player.js:
@@ -3622,14 +4024,14 @@ function updateGame(dt) {
     }
     g.x += g.vx * dt;
     g.z += g.vz * dt;
-    // Headbutt (touch action button): short forward lunge along the camera heading.
-    if (state.headbuttUntil && performance.now() < state.headbuttUntil) {
-      const fx = Math.sin(state.camYaw), fz = Math.cos(state.camYaw);
-      g.x += fx * 900 * dt;
-      g.z += fz * 900 * dt;
-      turnGoatToward(g, state.camYaw, dt);
-      moving = true;
-      if (moveSpeed < 620) moveSpeed = 620;
+    // Authentic GGAbilityHorn: plays the Ram animation (0.507 s) and deals
+    // directional horn knockback to props in front of headSocket — NO fake lunge.
+    if (state.headbuttRemain > 0) {
+      state.headbuttRemain = Math.max(0, state.headbuttRemain - dt);
+      if (!state.headbuttHitDone && (HEADBUTT_DURATION - state.headbuttRemain) >= HEADBUTT_HIT_AT) {
+        state.headbuttHitDone = true;
+        performHeadbuttImpact();
+      }
     }
     const preVx = g.vx, preVz = g.vz;
     // Authored pawn collision: circle radius 25 swept against cooked BodySetup OBBs.
@@ -3665,7 +4067,7 @@ function updateGame(dt) {
     // wall whose normal.z lies in [mMinRunnableWallZ -0.1, mMaxRunnableWallZ 0.8]
     // when the pawn approaches into the wall (mMaxWallRunDot 0.25 gate) and
     // mReadyToWallRun is set. mTresholdWallRunDot 0 allows any positive approach.
-    if (!g.wallRun && !g.grounded && g.readyToWallRun && state.wallContact && state.wallRunCooldown <= 0) {
+    if (!g.wallRun && ((!g.grounded && g.readyToWallRun) || (g.grounded && Math.hypot(preVx, preVz) > 650)) && state.wallContact && state.wallRunCooldown <= 0) {
       const c = state.wallContact;
       const approach = -(preVx * c.nx + preVz * c.nz);
       const hSpeed = Math.hypot(preVx, preVz);
@@ -3791,7 +4193,7 @@ function updateGame(dt) {
           if (state.impactEvents.length > 32) state.impactEvents.shift();
           state.triedPerfectLanding = false;
           if (ragdollReason === 'orientation' || ragdollReason === 'speed') {
-            const velUE = [-impactVx, -impactVz, impactVy];
+            const velUE = [impactVx, -impactVz, impactVy];
             const started = startRagdollFromVelocity(velUE, ragdollReason, {
               impactSpeed: +impactSpeed.toFixed(1), horizontalSpeed: +hSpeed.toFixed(1), facingDot: +facingDot.toFixed(3),
             });
@@ -3889,6 +4291,7 @@ function updateGame(dt) {
         clip = hSpeed > 10 ? (hSpeed >= 554 ? 'Sprint' : 'Run') : 'Idle';
       }
     }
+    if (state.headbuttRemain > 0) clip = 'Ram';
     setGoatClip(g, clip, nowMs);
     g.speed = g.wallRun ? Math.max(WALLRUN.runSpeed, hSpeed) : (moveSpeed > hSpeed ? moveSpeed : hSpeed);
     if (hSpeed > 1) moving = true;
@@ -3973,8 +4376,8 @@ function buildDancer(data) {
 
   const bones = data.bones;
   const n = bones.length;
-  const DQ = new URLSearchParams(location.search).get('dq') || '';
-  if (DQ.includes('conj')) {
+  const debugQuery = new URLSearchParams(location.search).get('dq') || '';
+  if (debugQuery.includes('conj')) {
     for (let i = 1; i < n; i++) { const q = bones[i].quaternion; q[0] = -q[0]; q[1] = -q[1]; q[2] = -q[2]; }
     for (const tr of data.animation.tracks) {
       const bi = typeof tr.bone === 'number' ? tr.bone : bones.findIndex(b => b.name === tr.bone);
@@ -4046,7 +4449,7 @@ function buildDancer(data) {
     model: new Float32Array(data.model), bboxLocal: data.bboxLocal, data, bones, n, tracks, dur,
     restLocal, localMats, skinned: new Float32Array(n * 16), tmpM,
     update(time) {
-      if (DQ.includes('ident')) { for (let i = 0; i < n; i++) { this.skinned.fill(0, i*16, i*16+16); this.skinned[i*16]=this.skinned[i*16+5]=this.skinned[i*16+10]=this.skinned[i*16+15]=1; } return; }
+      if (debugQuery.includes('ident')) { for (let i = 0; i < n; i++) { this.skinned.fill(0, i*16, i*16+16); this.skinned[i*16]=this.skinned[i*16+5]=this.skinned[i*16+10]=this.skinned[i*16+15]=1; } return; }
       const t = ((time % dur) + dur) % dur;
       for (let i = 0; i < n; i++) {
         const b = bones[i];
@@ -4337,9 +4740,7 @@ function computeViews() {
   }
   // exterior map context: looking across the extracted UE3 house facade, balcony, beech trees and sky
   views.window = { eye: [40000, 20000, 120000], target: [30000, 20000, 320000] };
-  // Historical reference frame framing bookmark used only by the visual parity
-  // gameplay uses the native defaults (420/50/-16.875) above.
-  // gameplay uses the native defaults (420/50/-16.875) above.
+  // reference framing bookmark; gameplay uses the defaults (420/50/-16.875) above.
   {
     const refTarget = [state.goat.x, state.groundY + state.goat.y + REF_VIEW_TARGET_Y_OFF, state.goat.z];
     views.spawn_reference = eyeFor(state.camYaw, REF_VIEW_PITCH_DEG * Math.PI / 180, REF_VIEW_DIST, refTarget);
@@ -4510,7 +4911,7 @@ const DETAIL_DEF = new Float32Array([3, 3]);
 const _pw = new Float32Array(4);
 const _ragQ4 = new Float32Array(4);
 const _transDepthCmp = (a, b) => b._d2 - a._d2;
-function wallContactNote(c, obj, x, z, feetY, nx, nz, ny, top, pen, kind) {
+function recordWallContact(c, obj, x, z, feetY, nx, nz, ny, top, pen, kind) {
   if (obj !== state.goat) return;
   if (top <= feetY + 40) return;
   if (kind === 'tri') {
@@ -4619,12 +5020,12 @@ function setFogUniforms(u, camEyeV) {
 // Cache last uploaded basic-pass uniform values so consecutive static/actor
 // draws that share material state skip redundant WebGL calls (Firefox in-process
 // WebGL marshals every uniform call; ~57 draws share most of these per frame).
-const _bc = {
+const basicUniformCache = {
   color: new Float32Array([NaN, NaN, NaN]), shade: NaN, alphaTest: NaN,
   opacity: NaN, reflMode: NaN, reflScale: new Float32Array([NaN, NaN, NaN]),
   specColor: new Float32Array([NaN, NaN, NaN]), specPow: NaN,
   uvScale: new Float32Array([NaN, NaN]), emissive: new Float32Array([NaN, NaN, NaN]),
-  authSun: NaN, vlm: NaN, hasShadow: NaN, sun: new Float32Array([NaN, NaN, NaN]),
+  receivesSun: NaN, vlm: NaN, hasShadow: NaN, sun: new Float32Array([NaN, NaN, NaN]),
   envDir: new Float32Array([NaN, NaN, NaN]), envRad: new Float32Array([NaN, NaN, NaN]),
   envUp: new Float32Array([NaN, NaN, NaN]), envLo: new Float32Array([NaN, NaN, NaN]),
   useNormal: NaN, useDetail: NaN, useTex: NaN, normalScale: new Float32Array([NaN, NaN]),
@@ -4632,22 +5033,22 @@ const _bc = {
 };
 // Last bound texture per basic-pass sampler unit and last active unit. Cleared
 // at frame setup and after the sky pass changes unit 0/3 bindings.
-const _bs = { unit: 0, tex0: null, nrm: null, det: null, refl: null };
-function _u3(loc, c, v) {
+const basicTextureCache = { unit: 0, tex0: null, nrm: null, det: null, refl: null };
+function setUniform3Cached(loc, c, v) {
   const x = v[0], y = v[1], z = v[2];
   if (c[0] === x && c[1] === y && c[2] === z) return;
   c[0] = x; c[1] = y; c[2] = z;
   gl.uniform3f(loc, x, y, z);
 }
-function _u2(loc, c, x, y) {
+function setUniform2Cached(loc, c, x, y) {
   if (c[0] === x && c[1] === y) return;
   c[0] = x; c[1] = y;
   gl.uniform2f(loc, x, y);
 }
 function _invalidateBasicCache() {
-  for (const k in _bc) {
-    const c = _bc[k];
-    if (typeof c === 'number') _bc[k] = NaN;
+  for (const k in basicUniformCache) {
+    const c = basicUniformCache[k];
+    if (typeof c === 'number') basicUniformCache[k] = NaN;
     else if (c.length === 2) { c[0] = NaN; c[1] = NaN; }
     else { c[0] = NaN; c[1] = NaN; c[2] = NaN; }
   }
@@ -4655,74 +5056,74 @@ function _invalidateBasicCache() {
 const _sunTmp = new Float32Array(3);
 function applyBasicDraw(d) {
   gl.bindVertexArray(d.vao);
-  _u3(U.basic.color, _bc.color, d.color);
+  setUniform3Cached(uniforms.basic.color, basicUniformCache.color, d.color);
   let v = d.shade;
-  if (_bc.shade !== v) { _bc.shade = v; gl.uniform1f(U.basic.shade, v); }
+  if (basicUniformCache.shade !== v) { basicUniformCache.shade = v; gl.uniform1f(uniforms.basic.shade, v); }
   v = d.masked ? 1.0 : 0.0;
-  if (_bc.alphaTest !== v) { _bc.alphaTest = v; gl.uniform1f(U.basic.alphaTest, v); }
+  if (basicUniformCache.alphaTest !== v) { basicUniformCache.alphaTest = v; gl.uniform1f(uniforms.basic.alphaTest, v); }
   v = d.opacity !== undefined ? d.opacity : 1.0;
-  if (_bc.opacity !== v) { _bc.opacity = v; gl.uniform1f(U.basic.opacity, v); }
+  if (basicUniformCache.opacity !== v) { basicUniformCache.opacity = v; gl.uniform1f(uniforms.basic.opacity, v); }
   v = d.reflMode || 0.0;
-  if (_bc.reflMode !== v) { _bc.reflMode = v; gl.uniform1f(U.basic.reflMode, v); }
-  _u3(U.basic.reflScale, _bc.reflScale, d.reflScale || ZERO3);
-  _u3(U.basic.specColor, _bc.specColor, d.specColor || ZERO3);
+  if (basicUniformCache.reflMode !== v) { basicUniformCache.reflMode = v; gl.uniform1f(uniforms.basic.reflMode, v); }
+  setUniform3Cached(uniforms.basic.reflScale, basicUniformCache.reflScale, d.reflScale || ZERO3);
+  setUniform3Cached(uniforms.basic.specColor, basicUniformCache.specColor, d.specColor || ZERO3);
   v = d.specPow || 15.0;
-  if (_bc.specPow !== v) { _bc.specPow = v; gl.uniform1f(U.basic.specPow, v); }
-  _u2(U.basic.uvScale, _bc.uvScale, d.uvScale[0], d.uvScale[1]);
-  _u3(U.basic.emissive, _bc.emissive, d.emissive || ZERO3);
-  v = d.authSun || 0.0;
-  if (_bc.authSun !== v) { _bc.authSun = v; gl.uniform1f(U.basic.authSun, v); }
+  if (basicUniformCache.specPow !== v) { basicUniformCache.specPow = v; gl.uniform1f(uniforms.basic.specPow, v); }
+  setUniform2Cached(uniforms.basic.uvScale, basicUniformCache.uvScale, d.uvScale[0], d.uvScale[1]);
+  setUniform3Cached(uniforms.basic.emissive, basicUniformCache.emissive, d.emissive || ZERO3);
+  v = d.receivesSun || 0.0;
+  if (basicUniformCache.receivesSun !== v) { basicUniformCache.receivesSun = v; gl.uniform1f(uniforms.basic.receivesSun, v); }
   v = d.vlm ? 1.0 : 0.0;
-  if (_bc.vlm !== v) { _bc.vlm = v; gl.uniform1f(U.basic.vlm, v); }
+  if (basicUniformCache.vlm !== v) { basicUniformCache.vlm = v; gl.uniform1f(uniforms.basic.vlm, v); }
   v = d.hasShadow ? 1.0 : 0.0;
-  if (_bc.hasShadow !== v) { _bc.hasShadow = v; gl.uniform1f(U.basic.hasShadow, v); }
+  if (basicUniformCache.hasShadow !== v) { basicUniformCache.hasShadow = v; gl.uniform1f(uniforms.basic.hasShadow, v); }
   const de = d.env;
   if (de) {
     const dom = d.sunRel === 0 ? 0 : (de.dom !== undefined ? de.dom : 1);
     _sunTmp[0] = SUN_RAD[0] * dom; _sunTmp[1] = SUN_RAD[1] * dom; _sunTmp[2] = SUN_RAD[2] * dom;
-    _u3(U.basic.sunRadiance, _bc.sun, _sunTmp);
-    _u3(U.basic.envDir, _bc.envDir, de.dir || ENV_DIR_DEF);
-    _u3(U.basic.envRadiance, _bc.envRad, de.rad || ZERO3);
-    _u3(U.basic.envUpper, _bc.envUp, de.up);
-    _u3(U.basic.envLower, _bc.envLo, de.lo);
+    setUniform3Cached(uniforms.basic.sunRadiance, basicUniformCache.sun, _sunTmp);
+    setUniform3Cached(uniforms.basic.envDir, basicUniformCache.envDir, de.dir || ENV_DIR_DEF);
+    setUniform3Cached(uniforms.basic.envRadiance, basicUniformCache.envRad, de.rad || ZERO3);
+    setUniform3Cached(uniforms.basic.envUpper, basicUniformCache.envUp, de.up);
+    setUniform3Cached(uniforms.basic.envLower, basicUniformCache.envLo, de.lo);
   } else {
     const sr = d.sunRel === 0 ? 0 : 1;
     _sunTmp[0] = SUN_RAD[0] * sr; _sunTmp[1] = SUN_RAD[1] * sr; _sunTmp[2] = SUN_RAD[2] * sr;
-    _u3(U.basic.sunRadiance, _bc.sun, _sunTmp);
+    setUniform3Cached(uniforms.basic.sunRadiance, basicUniformCache.sun, _sunTmp);
   }
   v = d.normalTex ? 1.0 : 0.0;
-  if (_bc.useNormal !== v) { _bc.useNormal = v; gl.uniform1f(U.basic.useNormal, v); }
+  if (basicUniformCache.useNormal !== v) { basicUniformCache.useNormal = v; gl.uniform1f(uniforms.basic.useNormal, v); }
   v = d.detailTex ? 1.0 : 0.0;
-  if (_bc.useDetail !== v) { _bc.useDetail = v; gl.uniform1f(U.basic.useDetail, v); }
+  if (basicUniformCache.useDetail !== v) { basicUniformCache.useDetail = v; gl.uniform1f(uniforms.basic.useDetail, v); }
   const ns = d.normalScale || ONE2, ds = d.detailScale || DETAIL_DEF;
-  _u2(U.basic.normalScale, _bc.normalScale, ns[0], ns[1]);
-  _u2(U.basic.detailScale, _bc.detailScale, ds[0], ds[1]);
+  setUniform2Cached(uniforms.basic.normalScale, basicUniformCache.normalScale, ns[0], ns[1]);
+  setUniform2Cached(uniforms.basic.detailScale, basicUniformCache.detailScale, ds[0], ds[1]);
   if (d.normalTex) {
-    if (_bs.nrm !== d.normalTex) {
-      if (_bs.unit !== 4) { gl.activeTexture(gl.TEXTURE4); _bs.unit = 4; }
-      gl.bindTexture(gl.TEXTURE_2D, d.normalTex); _bs.nrm = d.normalTex;
+    if (basicTextureCache.nrm !== d.normalTex) {
+      if (basicTextureCache.unit !== 4) { gl.activeTexture(gl.TEXTURE4); basicTextureCache.unit = 4; }
+      gl.bindTexture(gl.TEXTURE_2D, d.normalTex); basicTextureCache.nrm = d.normalTex;
     }
   }
   if (d.detailTex) {
-    if (_bs.det !== d.detailTex) {
-      if (_bs.unit !== 5) { gl.activeTexture(gl.TEXTURE5); _bs.unit = 5; }
-      gl.bindTexture(gl.TEXTURE_2D, d.detailTex); _bs.det = d.detailTex;
+    if (basicTextureCache.det !== d.detailTex) {
+      if (basicTextureCache.unit !== 5) { gl.activeTexture(gl.TEXTURE5); basicTextureCache.unit = 5; }
+      gl.bindTexture(gl.TEXTURE_2D, d.detailTex); basicTextureCache.det = d.detailTex;
     }
   }
   if (d.reflTex) {
-    if (_bs.refl !== d.reflTex) {
-      if (_bs.unit !== 3) { gl.activeTexture(gl.TEXTURE3); _bs.unit = 3; }
-      gl.bindTexture(gl.TEXTURE_2D, d.reflTex); _bs.refl = d.reflTex;
+    if (basicTextureCache.refl !== d.reflTex) {
+      if (basicTextureCache.unit !== 3) { gl.activeTexture(gl.TEXTURE3); basicTextureCache.unit = 3; }
+      gl.bindTexture(gl.TEXTURE_2D, d.reflTex); basicTextureCache.refl = d.reflTex;
     }
   }
   if (d.tex) {
-    if (_bs.tex0 !== d.tex) {
-      if (_bs.unit !== 0) { gl.activeTexture(gl.TEXTURE0); _bs.unit = 0; }
-      gl.bindTexture(gl.TEXTURE_2D, d.tex); _bs.tex0 = d.tex;
+    if (basicTextureCache.tex0 !== d.tex) {
+      if (basicTextureCache.unit !== 0) { gl.activeTexture(gl.TEXTURE0); basicTextureCache.unit = 0; }
+      gl.bindTexture(gl.TEXTURE_2D, d.tex); basicTextureCache.tex0 = d.tex;
     }
-    if (_bc.useTex !== 1.0) { _bc.useTex = 1.0; gl.uniform1f(U.basic.useTex, 1.0); }
-  } else if (_bc.useTex !== 0.0) {
-    _bc.useTex = 0.0; gl.uniform1f(U.basic.useTex, 0.0);
+    if (basicUniformCache.useTex !== 1.0) { basicUniformCache.useTex = 1.0; gl.uniform1f(uniforms.basic.useTex, 1.0); }
+  } else if (basicUniformCache.useTex !== 0.0) {
+    basicUniformCache.useTex = 0.0; gl.uniform1f(uniforms.basic.useTex, 0.0);
   }
   gl.drawElements(gl.TRIANGLES, d.count, d.type, 0);
 }
@@ -4741,9 +5142,42 @@ function renderFrame(dt) {
 
   const g = state.goat;
   const groundY = state.groundY;
+  let camUp = (state.viewOverride && state.viewOverride.up) || UP;
   if (state.viewOverride) {
     camEye[0] = state.viewOverride.eye[0]; camEye[1] = state.viewOverride.eye[1]; camEye[2] = state.viewOverride.eye[2];
     camTarget[0] = state.viewOverride.target[0]; camTarget[1] = state.viewOverride.target[1]; camTarget[2] = state.viewOverride.target[2];
+  } else if (state.appMode === 'board') {
+    computeBoardCamera(w, h, camEye, camTarget, state.swoop.curUp);
+    camUp = state.swoop.curUp;
+  } else if (state.swoop.active) {
+    // Butter-smooth GTA-style camera swoop: quaternion SLERP on camera
+    // orientation + quintic smoothstep on eye position with a gentle vertical
+    // lift. Zero gimbal twist, zero velocity jump at handoff (C1 continuous).
+    const sw = state.swoop;
+    const s = Math.max(0, Math.min(1, sw.t));
+    const u = s * s * s * (s * (s * 6 - 15) + 10);
+    let goalEye, goalQuat;
+    if (sw.dir === 'in') {
+      goalEye = sw.goalEye;
+      goalQuat = sw.goalQuat;
+    } else {
+      const bEye = [0, 0, 0], bTarget = [0, 0, 0], bUp = [0, 0, 0];
+      computeBoardCamera(w, h, bEye, bTarget, bUp);
+      goalEye = bEye;
+      goalQuat = basisToQuat(bEye, bTarget, bUp);
+    }
+    const om = 1 - u;
+    const arcLift = 650 * 4 * u * om;
+    camEye[0] = sw.fromEye[0] * om + goalEye[0] * u;
+    camEye[1] = sw.fromEye[1] * om + goalEye[1] * u + arcLift;
+    camEye[2] = sw.fromEye[2] * om + goalEye[2] * u;
+    const q = quatSlerp(sw.fromQuat, goalQuat, u);
+    const fwd = [0, 0, 0];
+    quatToForwardUp(q, fwd, sw.curUp);
+    camTarget[0] = camEye[0] + fwd[0] * 1000;
+    camTarget[1] = camEye[1] + fwd[1] * 1000;
+    camTarget[2] = camEye[2] + fwd[2] * 1000;
+    camUp = sw.curUp;
   } else {
     camTarget[0] = g.x; camTarget[1] = groundY + g.y + state.camTargetYOff; camTarget[2] = g.z;
     const cp = Math.cos(state.camPitch), sp = Math.sin(state.camPitch);
@@ -4753,12 +5187,13 @@ function renderFrame(dt) {
     camEye[0] = camTarget[0] - fx * clip.dist;
     camEye[1] = camTarget[1] - fy * clip.dist;
     camEye[2] = camTarget[2] - fz * clip.dist;
-    // Camera boom floor clip: keep the orbital camera above the GoatPad deck when
-    // pitching up from below (base game clips the boom with an 8-unit probe).
+    // Camera boom floor clip: keep the orbital camera above the current floor
+    // only when the target itself is above that floor (avoid collapsing t -> 0
+    // when falling past a ledge below a stale groundY).
     const minEyeY = groundY + 8;
-    if (camEye[1] < minEyeY) {
+    if (camTarget[1] > minEyeY + 1 && camEye[1] < minEyeY) {
       const denom = camTarget[1] - camEye[1];
-      const t = denom > 1e-3 ? Math.max(0, Math.min(1, (camTarget[1] - minEyeY) / denom)) : 0;
+      const t = denom > 1e-3 ? Math.max(0.05, Math.min(1, (camTarget[1] - minEyeY) / denom)) : 0.05;
       camEye[0] = camTarget[0] + (camEye[0] - camTarget[0]) * t;
       camEye[1] = minEyeY;
       camEye[2] = camTarget[2] + (camEye[2] - camTarget[2]) * t;
@@ -4778,50 +5213,50 @@ function renderFrame(dt) {
   lc.eye[0] = camEye[0]; lc.eye[1] = camEye[1]; lc.eye[2] = camEye[2];
   lc.target[0] = camTarget[0]; lc.target[1] = camTarget[1]; lc.target[2] = camTarget[2];
   lc.near = nearPlane; lc.far = 260000; lc.reversed = revDepth;
-  const camUp = (state.viewOverride && state.viewOverride.up) || UP;
   const view = mat4LookAt(camEye, camTarget, camUp, _view);
   // Rotation-only view: all vertex shaders subtract uCamPos in camera-relative
   // space so world-coordinate magnitude (~100k-460k) never enters depth clip math.
   for (let i = 0; i < 16; i++) _viewR[i] = view[i];
   _viewR[12] = 0; _viewR[13] = 0; _viewR[14] = 0;
   viewProj = mat4Multiply(proj, _viewR, _vp);
+  if (state.appMode === 'board') projectBoardGoatBadge(viewProj, camEye);
   updateHeightFog(camEye, camTarget);
 
   // Authentic Launchpad world: house/room, floor, speakers, props, base, BSP
   gl.useProgram(basicProg);
-  gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
-  gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
-  gl.uniform3fv(U.basic.light, SUN_DIR);
-  gl.uniform3fv(U.basic.camPos, camEye);
-  gl.uniform3fv(U.basic.sunRadiance, SUN_RAD);
-  gl.uniform3fv(U.basic.envDir, ENV_DIR_DEF);
-  gl.uniform3fv(U.basic.envRadiance, ZERO3);
-  gl.uniform3fv(U.basic.envUpper, ZERO3);
-  gl.uniform3fv(U.basic.envLower, ZERO3);
-  gl.uniform3fv(U.basic.emissive, ZERO3);
-  gl.uniform1f(U.basic.authSun, 0.0);
-  gl.uniform1f(U.basic.vlm, 0.0);
-  gl.uniform1f(U.basic.hasShadow, 0.0);
-  gl.uniform1f(U.basic.useNormal, 0.0);
-  gl.uniform1f(U.basic.useDetail, 0.0);
-  gl.uniform2f(U.basic.normalScale, 1, 1);
-  gl.uniform2f(U.basic.detailScale, 3, 3);
-  gl.uniform1i(U.basic.tex, 0);
-  gl.uniform1i(U.basic.normalTex, 4);
-  gl.uniform1i(U.basic.detailTex, 5);
+  gl.uniformMatrix4fv(uniforms.basic.vp, false, viewProj);
+  gl.uniformMatrix4fv(uniforms.basic.model, false, IDENTITY4);
+  gl.uniform3fv(uniforms.basic.light, SUN_DIR);
+  gl.uniform3fv(uniforms.basic.camPos, camEye);
+  gl.uniform3fv(uniforms.basic.sunRadiance, SUN_RAD);
+  gl.uniform3fv(uniforms.basic.envDir, ENV_DIR_DEF);
+  gl.uniform3fv(uniforms.basic.envRadiance, ZERO3);
+  gl.uniform3fv(uniforms.basic.envUpper, ZERO3);
+  gl.uniform3fv(uniforms.basic.envLower, ZERO3);
+  gl.uniform3fv(uniforms.basic.emissive, ZERO3);
+  gl.uniform1f(uniforms.basic.receivesSun, 0.0);
+  gl.uniform1f(uniforms.basic.vlm, 0.0);
+  gl.uniform1f(uniforms.basic.hasShadow, 0.0);
+  gl.uniform1f(uniforms.basic.useNormal, 0.0);
+  gl.uniform1f(uniforms.basic.useDetail, 0.0);
+  gl.uniform2f(uniforms.basic.normalScale, 1, 1);
+  gl.uniform2f(uniforms.basic.detailScale, 3, 3);
+  gl.uniform1i(uniforms.basic.tex, 0);
+  gl.uniform1i(uniforms.basic.normalTex, 4);
+  gl.uniform1i(uniforms.basic.detailTex, 5);
   gl.activeTexture(gl.TEXTURE0);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, textures.lm_avg);
-  gl.uniform1i(U.basic.lmAvg, 1);
+  gl.uniform1i(uniforms.basic.lmAvg, 1);
   gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, textures.lm_dir);
-  gl.uniform1i(U.basic.lmDir, 2);
+  gl.uniform1i(uniforms.basic.lmDir, 2);
   const lmAtlasMeta = (state.sceneHeader && state.sceneHeader.lmAtlas) || null;
-  gl.uniform2f(U.basic.lmTexel, lmAtlasMeta ? 1 / lmAtlasMeta.w : 1 / 2048, lmAtlasMeta ? 1 / lmAtlasMeta.h : 1 / 4096);
+  gl.uniform2f(uniforms.basic.lmTexel, lmAtlasMeta ? 1 / lmAtlasMeta.w : 1 / 2048, lmAtlasMeta ? 1 / lmAtlasMeta.h : 1 / 4096);
   gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, textures.lm_shadow || null);
-  gl.uniform1i(U.basic.lmShadow, 6);
-  gl.uniform2f(U.basic.shadowTexel, lmAtlasMeta && lmAtlasMeta.shadowW ? 1 / lmAtlasMeta.shadowW : 1 / 2048, lmAtlasMeta && lmAtlasMeta.shadowH ? 1 / lmAtlasMeta.shadowH : 1 / 2048);
+  gl.uniform1i(uniforms.basic.lmShadow, 6);
+  gl.uniform2f(uniforms.basic.shadowTexel, lmAtlasMeta && lmAtlasMeta.shadowW ? 1 / lmAtlasMeta.shadowW : 1 / 2048, lmAtlasMeta && lmAtlasMeta.shadowH ? 1 / lmAtlasMeta.shadowH : 1 / 2048);
   gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, textures.cube ? textures.cube.Level_02 : null);
-  gl.uniform1i(U.basic.reflTex, 3);
-  setFogUniforms(U.basic, camEye);
+  gl.uniform1i(uniforms.basic.reflTex, 3);
+  setFogUniforms(uniforms.basic, camEye);
   gl.activeTexture(gl.TEXTURE0);
   // Sort translucent glass back-to-front for stable alpha compositing.
   if (staticTransDraws.length > 1) {
@@ -4834,7 +5269,7 @@ function renderFrame(dt) {
   }
   // Direct uniform defaults/texture binds above bypass applyBasicDraw caches.
   _invalidateBasicCache();
-  _bs.unit = 0; _bs.tex0 = null; _bs.nrm = null; _bs.det = null; _bs.refl = null;
+  basicTextureCache.unit = 0; basicTextureCache.tex0 = null; basicTextureCache.nrm = null; basicTextureCache.det = null; basicTextureCache.refl = null;
   // UE3 models are single-sided: mirroring to app space makes front faces CW.
   // Back-face culling removes hidden faces from closed opaque world/prop meshes
   // (less GPU fill/vertex work); translucent glass/additive passes stay two-sided.
@@ -4874,11 +5309,11 @@ function renderFrame(dt) {
     mat4Multiply(_gRot, _gModel, _gR2);
     mat4Translate(p.x, p.y, p.z, _gTrans);
     mat4Multiply(_gTrans, _gR2, _gOut);
-    gl.uniformMatrix4fv(U.basic.model, false, _gOut);
+    gl.uniformMatrix4fv(uniforms.basic.model, false, _gOut);
     const pd = p.draws;
     for (let k = 0; k < pd.length; k++) applyBasicDraw(pd[k]);
   }
-  gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
+  gl.uniformMatrix4fv(uniforms.basic.model, false, IDENTITY4);
   gl.disable(gl.CULL_FACE);
 
   // Authentic sky domes first as background (no depth); opaque world draws over them.
@@ -4890,43 +5325,43 @@ function renderFrame(dt) {
     // of drawing its interior as coarse polygons over the enclosing dome.
     gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CW);
     gl.useProgram(skyProg);
-    gl.uniformMatrix4fv(U.sky.vp, false, viewProj);
-    gl.uniform3fv(U.sky.camPos, camEye);
-    gl.uniform1f(U.sky.depthSign, revDepth ? -1.0 : 1.0);
-    gl.uniform1f(U.sky.time, performance.now() / 1000);
-    gl.uniform3fv(U.sky.sunDir, skyMesh.header.sunDir);
-    gl.uniform3fv(U.sky.sunRadiance, skyMesh.header.sunRadiance);
-    gl.uniform1f(U.sky.outputGamma, 1.0 / 2.2);
-    setFogUniforms(U.sky, camEye);
+    gl.uniformMatrix4fv(uniforms.sky.vp, false, viewProj);
+    gl.uniform3fv(uniforms.sky.camPos, camEye);
+    gl.uniform1f(uniforms.sky.depthSign, revDepth ? -1.0 : 1.0);
+    gl.uniform1f(uniforms.sky.time, performance.now() / 1000);
+    gl.uniform3fv(uniforms.sky.sunDir, skyMesh.header.sunDir);
+    gl.uniform3fv(uniforms.sky.sunRadiance, skyMesh.header.sunRadiance);
+    gl.uniform1f(uniforms.sky.outputGamma, 1.0 / 2.2);
+    setFogUniforms(uniforms.sky, camEye);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, skyTex.cloud);
-    gl.uniform1i(U.sky.cloudMask, 0);
+    gl.uniform1i(uniforms.sky.cloudMask, 0);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, skyTex.cloudNormal);
-    gl.uniform1i(U.sky.cloudNormal, 1);
+    gl.uniform1i(uniforms.sky.cloudNormal, 1);
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, skyTex.stars);
-    gl.uniform1i(U.sky.stars, 2);
+    gl.uniform1i(uniforms.sky.stars, 2);
     gl.bindVertexArray(skyMesh.vao);
     const _domes = skyMesh.header;
     for (let di = 0; di < 2; di++) {
       const dome = di === 0 ? _domes.main : _domes.secondary;
       const p = dome.params;
-      gl.uniformMatrix4fv(U.sky.model, false, dome.model);
-      gl.uniform1f(U.sky.speed, p.speed);
-      gl.uniform3fv(U.sky.horizon, p.horizonColor);
-      gl.uniform3fv(U.sky.zenith, p.zenithColor);
-      gl.uniform1f(U.sky.cloudBrightness, p.cloudBrightness);
-      gl.uniform1f(U.sky.cloudDarkness, p.cloudDarkness);
-      gl.uniform1f(U.sky.cloudOpacity, p.cloudOpacity);
-      gl.uniform1f(U.sky.rimBrightness, p.rimBrightness);
-      gl.uniform1f(U.sky.skyBrightness, p.skyBrightness);
-      gl.uniform1f(U.sky.starTiling, p.starTiling);
-      gl.uniform3fv(U.sky.rimColor, p.rimColor);
-      gl.uniform1f(U.sky.rimColorAlpha, p.rimColorAlpha);
-      gl.uniform3fv(U.sky.starColor, p.starColor);
-      gl.uniform1f(U.sky.starColorAlpha, p.starColorAlpha);
-      gl.uniform3fv(U.sky.sunColor, p.sunColor);
-      gl.uniform1f(U.sky.sunColorAlpha, p.sunColorAlpha);
-      gl.uniform1f(U.sky.starsEnabled, p.stars);
-      gl.uniform1f(U.sky.largeSun, p.largeSun);
+      gl.uniformMatrix4fv(uniforms.sky.model, false, dome.model);
+      gl.uniform1f(uniforms.sky.speed, p.speed);
+      gl.uniform3fv(uniforms.sky.horizon, p.horizonColor);
+      gl.uniform3fv(uniforms.sky.zenith, p.zenithColor);
+      gl.uniform1f(uniforms.sky.cloudBrightness, p.cloudBrightness);
+      gl.uniform1f(uniforms.sky.cloudDarkness, p.cloudDarkness);
+      gl.uniform1f(uniforms.sky.cloudOpacity, p.cloudOpacity);
+      gl.uniform1f(uniforms.sky.rimBrightness, p.rimBrightness);
+      gl.uniform1f(uniforms.sky.skyBrightness, p.skyBrightness);
+      gl.uniform1f(uniforms.sky.starTiling, p.starTiling);
+      gl.uniform3fv(uniforms.sky.rimColor, p.rimColor);
+      gl.uniform1f(uniforms.sky.rimColorAlpha, p.rimColorAlpha);
+      gl.uniform3fv(uniforms.sky.starColor, p.starColor);
+      gl.uniform1f(uniforms.sky.starColorAlpha, p.starColorAlpha);
+      gl.uniform3fv(uniforms.sky.sunColor, p.sunColor);
+      gl.uniform1f(uniforms.sky.sunColorAlpha, p.sunColorAlpha);
+      gl.uniform1f(uniforms.sky.starsEnabled, p.stars);
+      gl.uniform1f(uniforms.sky.largeSun, p.largeSun);
       gl.drawElements(gl.TRIANGLES, skyMesh.count, gl.UNSIGNED_SHORT, 0);
     }
     gl.disable(gl.CULL_FACE);
@@ -4937,7 +5372,7 @@ function renderFrame(dt) {
     gl.activeTexture(gl.TEXTURE0);
     gl.useProgram(basicProg);
     // Sky bound its own textures on units 0/1/2 and cube on 3.
-    _bs.unit = 0; _bs.tex0 = null; _bs.refl = null;
+    basicTextureCache.unit = 0; basicTextureCache.tex0 = null; basicTextureCache.refl = null;
   }
 
   if (staticTransDraws.length && !state.glassHidden) {
@@ -4963,23 +5398,23 @@ function renderFrame(dt) {
     applyBasicDraw(d);
     gl.disable(gl.BLEND); gl.depthMask(true); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
-  gl.uniform1f(U.basic.opacity, 1.0);
-  gl.uniform1f(U.basic.reflMode, 0.0);
-  gl.uniform3fv(U.basic.reflScale, ZERO3);
-  _bc.opacity = 1.0; _bc.reflMode = 0.0; _bc.reflScale[0] = 0; _bc.reflScale[1] = 0; _bc.reflScale[2] = 0;
+  gl.uniform1f(uniforms.basic.opacity, 1.0);
+  gl.uniform1f(uniforms.basic.reflMode, 0.0);
+  gl.uniform3fv(uniforms.basic.reflScale, ZERO3);
+  basicUniformCache.opacity = 1.0; basicUniformCache.reflMode = 0.0; basicUniformCache.reflScale[0] = 0; basicUniformCache.reflScale[1] = 0; basicUniformCache.reflScale[2] = 0;
 
   // Authentic extracted UE3 CasualMan dancing NPC (GPU skinning, Partyboy clip)
   if (dancer) {
     dancer.update(performance.now() / 1000);
     gl.useProgram(dancerProg);
-    gl.uniformMatrix4fv(U.dancer.vp, false, viewProj);
-    gl.uniform3fv(U.dancer.camPos, camEye);
-    gl.uniformMatrix4fv(U.dancer.model, false, dancer.model);
-    gl.uniformMatrix4fv(U.dancer.bones, false, dancer.skinned);
-    gl.uniform3fv(U.dancer.light, lightDir);
+    gl.uniformMatrix4fv(uniforms.dancer.vp, false, viewProj);
+    gl.uniform3fv(uniforms.dancer.camPos, camEye);
+    gl.uniformMatrix4fv(uniforms.dancer.model, false, dancer.model);
+    gl.uniformMatrix4fv(uniforms.dancer.bones, false, dancer.skinned);
+    gl.uniform3fv(uniforms.dancer.light, lightDir);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, dancer.tex);
-    gl.uniform1i(U.dancer.tex, 0);
+    gl.uniform1i(uniforms.dancer.tex, 0);
     gl.bindVertexArray(dancer.vao);
     gl.drawElements(gl.TRIANGLES, dancer.count, dancer.type, 0);
     // project dancer bounds to screen for debug diagnostics
@@ -5008,8 +5443,8 @@ function renderFrame(dt) {
     }
   }
 
-  // Authentic goat mesh: GPU-skinned UE3 rig with Idle/Run/Sprint gait (fallback: static mesh)
-  if (goatRig || goatModel) {
+  // Authentic goat mesh: GPU-skinned UE3 rig (hidden while in overhead Soundboard mode)
+  if ((goatRig || goatModel) && state.appMode !== 'board') {
     mat4Translate(g.x, groundY + g.y + 48.5, g.z, _gTrans);
     if (state.ragdoll) {
       // Ragdoll uses upright yaw plus its own roll/pitch and never inherits a
@@ -5029,7 +5464,8 @@ function renderFrame(dt) {
       _gRot[8] = -wb.fx; _gRot[9] = -wb.fy; _gRot[10] = -wb.fz; _gRot[11] = 0;
       _gRot[12] = 0; _gRot[13] = 0; _gRot[14] = 0; _gRot[15] = 1;
     }
-    mat4Scale(1.05, 1.05, 1.05, _gScale);
+    const gScale = (state.ragdollCtl && state.ragdollCtl.active) ? 1.0 : 1.05;
+    mat4Scale(gScale, gScale, gScale, _gScale);
     mat4Multiply(_gRot, _gScale, _gModel);
     mat4Multiply(_gTrans, _gModel, _gOut);
     gl.activeTexture(gl.TEXTURE0);
@@ -5041,49 +5477,50 @@ function renderFrame(dt) {
       const sprintW = Math.max(0, Math.min(1, (spd - 500) / (554 - 500)));
       goatRig.update(dt, gc, FALL_BLEND[gc] ?? 0.12, sprintW);
       if (state.ragdollCtl && state.ragdollCtl.active) applyRagdollPose();
+      else applyFloppyTongue(dt);
       gl.useProgram(goatProg);
-      gl.uniformMatrix4fv(U.goat.vp, false, viewProj);
-      gl.uniform3fv(U.goat.camPos, camEye);
-      gl.uniformMatrix4fv(U.goat.model, false, _gOut);
-      gl.uniformMatrix4fv(U.goat.bones, false, goatRig.skinned);
-      gl.uniform3fv(U.goat.color, GOAT_COLOR);
-      gl.uniform1i(U.goat.tex, 0);
+      gl.uniformMatrix4fv(uniforms.goat.vp, false, viewProj);
+      gl.uniform3fv(uniforms.goat.camPos, camEye);
+      gl.uniformMatrix4fv(uniforms.goat.model, false, _gOut);
+      gl.uniformMatrix4fv(uniforms.goat.bones, false, goatRig.skinned);
+      gl.uniform3fv(uniforms.goat.color, GOAT_COLOR);
+      gl.uniform1i(uniforms.goat.tex, 0);
       gl.bindVertexArray(goatRig.vao);
       gl.drawElements(gl.TRIANGLES, goatRig.count, goatRig.type, 0);
     } else {
       gl.useProgram(basicProg);
-      gl.uniformMatrix4fv(U.basic.model, false, IDENTITY4);
-      gl.uniformMatrix4fv(U.basic.vp, false, viewProj);
-      gl.uniform3fv(U.basic.light, lightDir);
-      gl.uniform3fv(U.basic.emissive, [0, 0, 0]);
-      gl.uniform1f(U.basic.authSun, 0.0);
-      gl.uniform1f(U.basic.vlm, 0.0);
-      gl.uniform1f(U.basic.hasShadow, 0.0);
-      gl.uniform1f(U.basic.useNormal, 0.0);
-      gl.uniform1f(U.basic.useDetail, 0.0);
-      gl.uniform1f(U.basic.alphaTest, 0.0);
-      gl.uniform1i(U.basic.tex, 0);
+      gl.uniformMatrix4fv(uniforms.basic.model, false, IDENTITY4);
+      gl.uniformMatrix4fv(uniforms.basic.vp, false, viewProj);
+      gl.uniform3fv(uniforms.basic.light, lightDir);
+      gl.uniform3fv(uniforms.basic.emissive, [0, 0, 0]);
+      gl.uniform1f(uniforms.basic.receivesSun, 0.0);
+      gl.uniform1f(uniforms.basic.vlm, 0.0);
+      gl.uniform1f(uniforms.basic.hasShadow, 0.0);
+      gl.uniform1f(uniforms.basic.useNormal, 0.0);
+      gl.uniform1f(uniforms.basic.useDetail, 0.0);
+      gl.uniform1f(uniforms.basic.alphaTest, 0.0);
+      gl.uniform1i(uniforms.basic.tex, 0);
       gl.bindVertexArray(goatModel.subs[0].vao);
-      gl.uniformMatrix4fv(U.basic.model, false, _gOut);
-      gl.uniform3fv(U.basic.color, GOAT_COLOR);
-      gl.uniform1f(U.basic.shade, 0.0);
-      gl.uniform2f(U.basic.uvScale, 1, 1);
-      gl.uniform1f(U.basic.useTex, 1.0);
+      gl.uniformMatrix4fv(uniforms.basic.model, false, _gOut);
+      gl.uniform3fv(uniforms.basic.color, GOAT_COLOR);
+      gl.uniform1f(uniforms.basic.shade, 0.0);
+      gl.uniform2f(uniforms.basic.uvScale, 1, 1);
+      gl.uniform1f(uniforms.basic.useTex, 1.0);
       gl.drawElements(gl.TRIANGLES, goatModel.subs[0].count, goatModel.subs[0].type, 0);
     }
   }
 
   // 64 authentic pad keycaps, instanced (base + lit overlays) using authentic pad base/text textures
   gl.useProgram(padProg);
-  gl.uniformMatrix4fv(U.pad.vp, false, viewProj);
-  gl.uniform3fv(U.pad.camPos, camEye);
-  gl.uniform1f(U.pad.pulse, state.beatPulse);
+  gl.uniformMatrix4fv(uniforms.pad.vp, false, viewProj);
+  gl.uniform3fv(uniforms.pad.camPos, camEye);
+  gl.uniform1f(uniforms.pad.pulse, state.beatPulse);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, textures.pad_base);
-  gl.uniform1i(U.pad.base, 0);
+  gl.uniform1i(uniforms.pad.base, 0);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, textures.pad_text01);
-  gl.uniform1i(U.pad.text0, 1);
+  gl.uniform1i(uniforms.pad.text0, 1);
   gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, textures.pad_text02);
-  gl.uniform1i(U.pad.text1, 2);
+  gl.uniform1i(uniforms.pad.text1, 2);
   const cube = scene.meshes['BuildBlock_01'];
   gl.bindVertexArray(litPadVAOs.baseVAO);
   gl.drawElementsInstanced(gl.TRIANGLES, cube.subs[0].count, cube.subs[0].type, 0, padList.length);
@@ -5191,9 +5628,9 @@ async function init() {
   // prop actor index set), wait for its scripts to enter the HTTP queue, then
   // launch the texture request burst and parse collision on the main thread
   // while decodes are in flight.
-  state.authenticPropActorIdx = matchAuthenticPropActors(authPropData);
+  state.authoredPropActorIdx = matchPropActorsByTransform(authPropData);
   const _workerStart = performance.now();
-  const workerP = startStaticBuildWorker(ab, state.authenticPropActorIdx, staticWorkerPre).then(buckets => {
+  const workerP = startStaticBuildWorker(ab, state.authoredPropActorIdx, staticWorkerPre).then(buckets => {
     staticBuckets = buckets;
     _lt.staticBuildWorkerMs = +(performance.now() - _workerStart).toFixed(1);
     hitchMark('static-build-worker', { ms: _lt.staticBuildWorkerMs });
@@ -5201,7 +5638,7 @@ async function init() {
   }).catch(err => {
     console.warn('static build worker failed, main-thread fallback', err);
     _lt.staticBuildWorkerError = String(err && err.message || err);
-    buildStaticDrawsCPU(scene);
+    buildStaticBucketsCPU(scene);
     _lt.staticBuildWorkerMs = +(performance.now() - _workerStart).toFixed(1);
     return false;
   });
@@ -5254,7 +5691,6 @@ async function init() {
   hitchMark('shaders', { ms: _lt.shaderCompileMs });
   initUniforms();
   _t = performance.now();
-  setupMeshBufferRefs();
   buildPadBatches();
   buildPadTriggers(padTriggerData);
   setupMeshesInstancing();
@@ -5336,13 +5772,18 @@ async function init() {
   state.groundSupportOff = 35.8 - state.supportTop;
   state.groundY = 35.8;
 
-  // Goat starts on the authored PlayerStart pad (MELODY, grid 2,6) active, matching the reference.
-  const spawnPad = padGridKey.get('2,6');
-  if (spawnPad) {
-    state.active.add(spawnPad.index);
-    state.padActivations++;
+  // In ?mode=goat reference mode, pre-activate the authored PlayerStart pad (2,6).
+  // In default overhead soundboard mode, start clean with all 64 pads unlit.
+  if (INITIAL_APP_MODE === 'goat') {
+    const spawnPad = padGridKey.get('2,6');
+    if (spawnPad) {
+      state.active.add(spawnPad.index);
+      state.padActivations++;
+    }
+    state.goat.onPad = '2,6';
+  } else {
+    state.goat.onPad = null;
   }
-  state.goat.onPad = '2,6';
   // The cooked PlayerStart spawn pad is the default selection and must be the
   // first sound of a fresh session. Decode its authentic cue during cold load so
   // the first column step after the user's audio-unlock gesture has the buffer
@@ -5548,7 +5989,7 @@ async function init() {
     state.goat.roll = 0; state.goat.pitch = 0; state.goat.spinX = 0; state.goat.spinZ = 0;
     state.triedPerfectLanding = false; state.triedJumpTime = -100;
     state.lastLanding = null;
-    state.wasRagdollStartedByPlayer = false; state.comboBreakTime = 0;
+    state.wasRagdollStartedByPlayer = false; state.ragdollExitTime = 0;
     state.camYaw = (scene.header.camera.yawDeg ?? -118.24) * Math.PI / 180;
     state.camPitch = CAM_DEFAULT_PITCH_DEG * Math.PI / 180;
     state.camDist = CAM_DEFAULT_DIST;
@@ -5595,6 +6036,9 @@ async function init() {
     for (const idx of state.active) { const p = padList[idx]; if (p && p.gv >= 0 && p.gv < 8 && !cols[p.gv]) cols[p.gv] = p.audioKey; }
     return {
       thermosStep: state.thermosStep, cycle: state.thermosCycle, beats: state.beats,
+      beatSec: LAUNCHPAD_BEAT_SEC, barSec: LAUNCHPAD_BAR_SEC,
+      nextBarIdx: a.nextBarIdx !== undefined ? a.nextBarIdx : -1,
+      playingColumns: a.colKey ? a.colKey.slice() : [],
       transportLog: state.transportLog.slice(-16), activeColumns: cols,
       audioStep: a.step !== undefined ? a.step : null, audioCycle: a.cycle || 0,
       columnScheduled: a.columnScheduled || 0, columnSkipped: a.columnSkipped || 0, columnPending: a.columnPending || 0,
@@ -5718,7 +6162,7 @@ async function init() {
       root: root ? { position: [root.position.x, root.position.y, root.position.z], velocity: [root.velocity.x, root.velocity.y, root.velocity.z], speed: root.velocity.length() } : null,
       rules: { minRagdollTimeSeconds: ctl.rules.minRagdollTimeSeconds, standUpThresholdVelocity: ctl.rules.standUpThresholdVelocity, ragdollLandSpeed: ctl.rules.ragdollLandSpeed, gravity: 750, friction: 3.5 },
       wasRagdollStartedByPlayer: state.wasRagdollStartedByPlayer,
-      comboBreakTime: state.comboBreakTime,
+      ragdollExitTime: state.ragdollExitTime,
       bindings: { toggleRagdoll: 'Q', special: 'R', jumpStandUp: 'Space', wasdStandUpExec: 'W/A/S/D -> StandUp when !mWasRagdollStartedByPlayer && comboBreak > 1.0s' },
       events: state.ragdollEvents.slice(-12),
       manualLaunch: state.ragdollLaunch,
@@ -5754,10 +6198,8 @@ async function init() {
       groundSpeedForward: state.groundSpeedForward,
       walkSpeed: WALK_SPEED, sprintSpeed: SPRINT_SPEED, groundAccel: GROUND_ACCEL,
       groundFriction: GROUND_FRICTION, slowVelocity: SLOW_VELOCITY,
-      // Live/cooked GGGoat fields kept for audit: the camera-relative
-      // movement contract turns the goat to face its actual movement direction,
-      // so every held direction is forward-family locomotion (no pawn-relative
-      // reverse/strafe caps are reachable).
+      // camera-relative movement turns the goat toward its travel direction, so
+      // every held direction uses forward locomotion.
       reverseAccelRate: REVERSE_ACCEL, reverseSpeed: 200, strafeSpeed: 250,
       mass: 45, maxStepHeight: 20,
     },
@@ -5784,28 +6226,18 @@ async function init() {
     turnInterpSpeed: PAWN_TURN_INTERP_SPEED,
   });
 
-  window.__debugGL = () => ({ bonesLoc0: gl.getUniformLocation(dancerProg,'uBones[0]'), bonesLocBase: gl.getUniformLocation(dancerProg,'uBones'), bonesLoc42: gl.getUniformLocation(dancerProg,'uBones[42]'), storedNull: U.dancer.bones===null, err: gl.getError(), dancerTex: !!(dancer && dancer.tex), vao: !!(dancer && dancer.vao), count: dancer && dancer.count });
+  window.__debugGL = () => ({ bonesLoc0: gl.getUniformLocation(dancerProg,'uBones[0]'), bonesLocBase: gl.getUniformLocation(dancerProg,'uBones'), bonesLoc42: gl.getUniformLocation(dancerProg,'uBones[42]'), storedNull: uniforms.dancer.bones===null, err: gl.getError(), dancerTex: !!(dancer && dancer.tex), vao: !!(dancer && dancer.vao), count: dancer && dancer.count });
   state.inputLog = [];
   setupTouchControls();
+  setupModeSwitchButton();
   window.addEventListener('resize', resizeViewport);
   lastTime = performance.now();
   requestAnimationFrame(animate);
   window.dispatchEvent(new CustomEvent('launchpad-ready'));
 }
 
-// parseScene stores raw buffers on mesh.arrays for instancing.
-const _origParseScene = parseScene;
-function setupMeshBufferRefs() {
-  // parseScene already built VAOs; rebuild a tiny record of the cube buffers by re-uploading.
-  // We stored them during parseScene on scene.meshes[name].arrays in the patched version below.
-}
-// Enhance parseScene: keep buffers list and index buffer handle.
-function patchParseMeshes() {
-  // Re-parse minimal? Instead we modify parseScene behavior via stored properties in build.
-}
-// Because parseScene is defined above without arrays/ibo export, add them now by wrapping:
-const parseSceneBase = parseScene;
-// Reassign parseScene before init runs (init is async, module evaluation finishes first).
+// keep scene mesh buffers for instancing; init is async, so this wrapper is
+// assigned before first use.
 parseScene = function(arrayBuffer) {
   const dv = new DataView(arrayBuffer);
   const magic = String.fromCharCode(...new Uint8Array(arrayBuffer, 0, 5));
@@ -5819,8 +6251,7 @@ parseScene = function(arrayBuffer) {
     const nrmQ = m.nrm.fmt === 'i8n';
     const nrm = nrmQ ? new Int8Array(arrayBuffer, base + m.nrm.off, m.vcount * 3)
                      : new Float32Array(arrayBuffer, base + m.nrm.off, m.vcount * 3);
-    // Goat and all basic-shader meshes share the V flip in basicVS now (removed the
-    // earlier Goat-only UV flip workaround, which would double-flip).
+    // goat and basic-shader meshes share the V flip in basicVS.
     const uv = new Float32Array(arrayBuffer, base + m.uv.off, m.vcount * 2);
     const lmuv = m.lmuv ? new Float32Array(arrayBuffer, base + m.lmuv.off, m.vcount * 2) : uv;
     const tanQ = m.tan && m.tan.fmt === 'i8n';

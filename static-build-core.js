@@ -30,7 +30,7 @@ function parseBuildScene(arrayBuffer) {
 }
 // Merge all placed world actors into per-material buckets (pos/nrm/uv transformed
 // into world space) so the HD 530 draws the whole room in ~43 calls instead of 249.
-function buildBuckets(scene, propSet) {
+function buildStaticBuckets(scene, propSet) {
   const LED_Z = [19214.7, 18578.8, 17931.0, 17292.6, 16654.2, 16015.9, 15372.8, 14729.7];
   const buckets = new Map();
   // Work list: each actor plus, when authored, its cooked LOD1 variant draw.
@@ -45,7 +45,7 @@ function buildBuckets(scene, propSet) {
     work.push({ a, actorIdx, owner: a.lod ? actorIdx : -1, level: 0 });
     if (a.lod && scene.meshes[a.lod.mesh]) work.push({ a, actorIdx, owner: actorIdx, level: 1 });
   }
-  const readVlm = (meta) => {
+  const readVertexLightmapSlice = (meta) => {
     if (!meta || !meta.vlm || !scene.buf) return null;
     const bytes = new Uint8Array(scene.buf, scene.base + meta.vlm.off, meta.vlm.count * 7);
     return { A: bytes.subarray(0, meta.vlm.count * 3), B: bytes.subarray(meta.vlm.count * 3, meta.vlm.count * 6), S: bytes.subarray(meta.vlm.count * 6, meta.vlm.count * 7), count: meta.vlm.count };
@@ -57,7 +57,7 @@ function buildBuckets(scene, propSet) {
     const meshName = level === 1 ? a.lod.mesh : a.mesh;
     const mesh = scene.meshes[meshName];
     if (!mesh) continue;
-    const vlmData = readVlm(level === 1 ? (a.lod ? a.lod : null) : a);
+    const vlmData = readVertexLightmapSlice(level === 1 ? (a.lod ? a.lod : null) : a);
     const M = a.model;
     const mDet = M[0]*(M[5]*M[10]-M[6]*M[9]) - M[4]*(M[1]*M[10]-M[2]*M[9]) + M[8]*(M[1]*M[6]-M[2]*M[5]);
     const mDetSign = mDet < 0 ? -1 : 1;
@@ -72,7 +72,7 @@ function buildBuckets(scene, propSet) {
       // cooked map: 7 Bass base actors (baked lightmap) plus 8 BassLit overlay actors
       // (no lightmap, revealed in sequence by the 0.87 s SeqAct_Delay chain: overlay
       // order descending world z = gridV columns 0..7).
-      let ledOverlayCol = -1;
+      let ledOverlayIndex = -1;
       if (a.mesh === 'Thermos_02' && Math.abs(M[12] - 10452.5) < 30) {
         const lz = M[14];
         const overlay = !(a.lm || a.subLm);
@@ -81,7 +81,7 @@ function buildBuckets(scene, propSet) {
           let best = 1e9;
           for (let ci = 0; ci < LED_Z.length; ci++) {
             const d = Math.abs(lz - LED_Z[ci]);
-            if (d < best) { best = d; ledOverlayCol = ci; }
+            if (d < best) { best = d; ledOverlayIndex = ci; }
           }
         }
       }
@@ -97,14 +97,14 @@ function buildBuckets(scene, propSet) {
       const additive = m.blend === 'BLEND_Additive';
       const masked = m.blend === 'BLEND_Masked' && ['beech_03','beech_01_beech_a','Bush_01','Bush_02','Grass_02'].includes(a.mesh);
       // Authentic UE3 BLEND_Translucent (house window + Hotel_Glass_APEX panes):
-      // opacity from the mined material (0.25), emissive reflectionCube atlas when authored.
+      // material opacity and authored reflection cubemap atlas.
       const translucent = m.blend === 'BLEND_Translucent';
       const opacity = translucent ? (m.opacity !== undefined ? m.opacity : 1.0) : 1.0;
       const reflName = translucent && m.refl ? m.refl : null;
       const reflScale = reflName ? (m.rs || [0.5, 0.5, 0.5]) : [0, 0, 0];
       const shade = translucent ? 0.0 : 1.0;
       const env = (a.src !== undefined && scene.header.env) ? (scene.header.env[String(a.src)] || null) : null;
-      const authSun = (env && !additive && !translucent) ? 1.0 : 0.0;
+      const receivesSun = (env && !additive && !translucent) ? 1.0 : 0.0;
       const envKey = env ? (env.dom + '|' + env.up.join(',') + '|' + env.lo.join(',') + '|' + (env.dir ? env.dir.join(',') : '') + '|' + (env.rad ? env.rad.join(',') : '')) : '';
       const subLm = level === 1 ? (a.lod.lm || null) : (a.subLm && a.subLm[si] ? a.subLm[si] : a.lm);
       const atlas = scene.header.lmAtlas;
@@ -115,9 +115,9 @@ function buildBuckets(scene, propSet) {
       const useSh = !!(shCell && shade > 0.5 && !additive && !vlmData);
       const SW = (atlas && atlas.shadowW) || 1, SH = (atlas && atlas.shadowH) || 1;
       const sunRel = vlmData ? (a.sunRel !== undefined ? a.sunRel : 1) : (subLm && subLm.sun !== undefined ? subLm.sun : (a.sunRel !== undefined ? a.sunRel : 1));
-      const key = (item.owner >= 0 ? 'lod' + item.owner + '_' + level + '|' : '') + (vlmData ? 'vlm|' : '') + (useSh ? 'sh|' : '') + 'sr' + sunRel + '|' + (translucent ? 'tr' + actorIdx + '|' : '') + (ledOverlayCol >= 0 ? 'ledov' + ledOverlayCol + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + opacity + '|' + (reflName || '') + '|' + specColor.join(',') + '|' + specPow + '|' + emissive.join(',') + '|' + (m.ntex || '') + '|' + (m.dtex || '') + '|' + normalScale.join(',') + '|' + detailScale.join(',') + '|' + authSun + '|' + envKey;
+      const key = (item.owner >= 0 ? 'lod' + item.owner + '_' + level + '|' : '') + (vlmData ? 'vlm|' : '') + (useSh ? 'sh|' : '') + 'sr' + sunRel + '|' + (translucent ? 'tr' + actorIdx + '|' : '') + (ledOverlayIndex >= 0 ? 'ledov' + ledOverlayIndex + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + opacity + '|' + (reflName || '') + '|' + specColor.join(',') + '|' + specPow + '|' + emissive.join(',') + '|' + (m.ntex || '') + '|' + (m.dtex || '') + '|' + normalScale.join(',') + '|' + detailScale.join(',') + '|' + receivesSun + '|' + envKey;
       let b = buckets.get(key);
-      if (!b) { b = { texName: m.tex || null, color, uvScale, additive, masked, translucent, opacity, reflName, reflScale, shade, specColor, specPow, emissive, normalTexName: m.ntex || null, detailTexName: m.dtex || null, normalScale, detailScale, authSun, env, ledOverlayCol, lodOwner: item.owner, lodLevel: level, vlm: !!vlmData, hasShadow: useSh, sunRel, pos: new Float32Array(0), nrm: new Float32Array(0), uv: new Float32Array(0), lmu: new Float32Array(0), ls0: new Float32Array(0), ls1: new Float32Array(0), tan: new Float32Array(0), cell: new Float32Array(0), shu: new Float32Array(0), shcell: new Float32Array(0), idx: new Uint32Array(0), vc: 0, ic: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
+      if (!b) { b = { texName: m.tex || null, color, uvScale, additive, masked, translucent, opacity, reflName, reflScale, shade, specColor, specPow, emissive, normalTexName: m.ntex || null, detailTexName: m.dtex || null, normalScale, detailScale, receivesSun, env, ledOverlayIndex, lodOwner: item.owner, lodLevel: level, vlm: !!vlmData, hasShadow: useSh, sunRel, pos: new Float32Array(0), nrm: new Float32Array(0), uv: new Float32Array(0), lmu: new Float32Array(0), ls0: new Float32Array(0), ls1: new Float32Array(0), tan: new Float32Array(0), cell: new Float32Array(0), shu: new Float32Array(0), shcell: new Float32Array(0), idx: new Uint32Array(0), vc: 0, ic: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
       const vc = mesh.vcount;
       // Pass 1: size the bucket exactly so pass 2 writes into final-sized
       // typed arrays (no doubling reallocations / slack memory / transfers).
@@ -209,5 +209,5 @@ function buildBuckets(scene, propSet) {
 }
 
 
-scope.StaticBuildCore = { parseBuildScene, buildBuckets };
+scope.StaticBuildCore = { parseBuildScene, buildStaticBuckets };
 })(typeof self !== 'undefined' ? self : this);
