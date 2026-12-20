@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<link rel="manifest" href="./manifest.webmanifest">
 <title>GOATPAD 1337 Launchpad</title>
 <meta name="description" content="The Launchpad from Goat MMO Simulator, rebuilt for the web.">
 <meta property="og:type" content="website">
@@ -24,7 +25,11 @@
     --safe-r: env(safe-area-inset-right, 0px);
     --safe-b: env(safe-area-inset-bottom, 0px);
   }
-  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #10151c; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #10151c;
+    touch-action: none; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  }
   #gl { display: block; width: 100vw; height: 100vh; background: #10151c; cursor: grab; touch-action: none; }
   #gl:active { cursor: grabbing; }
   #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -57,8 +62,22 @@
     body { --jump: 72px; --headbutt: 64px; --ragdoll: 56px; --stick: 112px; --knob: 48px; --gap-h: 6px; }
   }
   #touchControls { display: none; position: fixed; inset: 0; z-index: 2; pointer-events: none;
-    transition: opacity .28s ease; }
-  #touchControls > * { pointer-events: auto; }
+    touch-action: none; transition: opacity .28s ease; }
+  #touchControls > * { pointer-events: auto; touch-action: none; }
+  #rotateHint {
+    display: none; position: fixed; z-index: 6; left: 50%; top: max(14px, env(safe-area-inset-top, 14px));
+    transform: translateX(-50%); align-items: center; gap: 7px;
+    padding: 7px 13px; border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(16, 21, 28, 0.82); color: #f4f7fb;
+    font: 600 12px/1 system-ui, -apple-system, sans-serif;
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    cursor: pointer; touch-action: none;
+  }
+  #rotateHint svg { width: 14px; height: 14px; flex: none; }
+  @media (pointer: coarse) and (orientation: portrait) {
+    body[data-mode="goat"]:not(.rotate-dismissed) #rotateHint { display: inline-flex; }
+  }
   @media (pointer: coarse), (max-width: 700px) {
     body[data-mode="goat"] #touchControls { display: block; }
   }
@@ -69,7 +88,7 @@
     position: fixed; z-index: 5; left: -999px; top: -999px;
     width: 28px; height: 28px; padding: 0; border: none; background: transparent;
     transform: translate(-50%, -50%);
-    cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+    cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent;
     transition: opacity .22s ease, transform .18s ease;
   }
   /* Expanding white ghost pulse of the Coffee Stain logo silhouette itself */
@@ -113,7 +132,7 @@
     font: 600 13px/1 system-ui, -apple-system, sans-serif; letter-spacing: 0.01em;
     backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
     box-shadow: 0 6px 22px rgba(0, 0, 0, 0.36);
-    cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+    cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent;
     opacity: 0.84;
     transition: opacity .25s ease, transform .18s ease, background .15s ease;
   }
@@ -180,6 +199,12 @@
     <rect x="3" y="16" width="5" height="5" rx="1"/><rect x="9.5" y="16" width="5" height="5" rx="1"/><rect x="16" y="16" width="5" height="5" rx="1"/>
   </svg>
   <span id="modeSwitchLabel">Soundboard</span>
+</button>
+<button id="rotateHint" type="button" aria-label="Rotate device to landscape">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="4" y="7" width="16" height="10" rx="2"/><path d="M12 3a9 9 0 0 1 8.5 6"/>
+  </svg>
+  <span>Rotate for landscape</span>
 </button>
 <div id="touchControls">
   <div id="moveStick" role="group" aria-label="Movement joystick">

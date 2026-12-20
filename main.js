@@ -2640,35 +2640,102 @@ window.addEventListener('keyup', (e) => { state.keyDown.delete(e.code); });
 // OnBecomeActive pitch -3072 rotators = -16.875 deg, horizontal FOV 70 deg.
 const CAM_ZOOM_MIN = 20, CAM_ZOOM_MAX = 1500, CAM_ZOOM_STEP = 50;
 const CAM_LOOK_SPEED = 0.003;
+const CAM_TOUCH_LOOK_SPEED = 0.0052;
+const canvasPointers = new Map();
 let drag = null;
+let pinchPrevDist = null;
+const isCoarsePointer = () => !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+let landscapeAttempted = false;
+function tryLockLandscape(forceFullscreen = false) {
+  if (!isCoarsePointer()) return;
+  const orient = screen.orientation;
+  const doLock = () => {
+    if (orient && typeof orient.lock === 'function') {
+      orient.lock('landscape').catch(() => {});
+    }
+  };
+  if (forceFullscreen && !document.fullscreenElement && document.documentElement.requestFullscreen) {
+    document.documentElement.requestFullscreen().then(doLock).catch(doLock);
+  } else {
+    doLock();
+  }
+}
+// Block mobile Safari pinch/double-tap page zoom so the user never gets stuck zoomed in.
+for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {
+  document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
+}
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 && e.button !== 2) return;
+  if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 2) return;
   e.preventDefault();
   ensureAudio();
+  if (!landscapeAttempted && isCoarsePointer()) {
+    landscapeAttempted = true;
+    tryLockLandscape(false);
+  }
   if (state.appMode === 'board') {
     const pad = pickBoardPad(e.clientX, e.clientY);
     if (pad) togglePad(pad, 'board-click');
     return;
   }
   if (state.appMode !== 'goat') return;
-  drag = { x: e.clientX, y: e.clientY, dragged: false, id: e.pointerId };
+  canvasPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+  if (canvasPointers.size === 1) {
+    drag = { x: e.clientX, y: e.clientY, dragged: false, id: e.pointerId, type: e.pointerType };
+    pinchPrevDist = null;
+  } else if (canvasPointers.size === 2) {
+    // Enter smooth 2-finger pinch-to-zoom (in & out) on the 3D camera; pause single-finger look.
+    drag = null;
+    const pts = [...canvasPointers.values()];
+    pinchPrevDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+  }
   state.inputEvents.push({ type: 'pointerdown', t: performance.now() });
   try { canvas.setPointerCapture?.(e.pointerId); } catch {}
 });
-window.addEventListener('pointerup', (e) => { if (drag && (e.pointerId === undefined || e.pointerId === drag.id)) drag = null; });
-window.addEventListener('pointercancel', () => { drag = null; });
-window.addEventListener('blur', () => { drag = null; });
+const endCanvasPointer = (e) => {
+  if (e.pointerId !== undefined) canvasPointers.delete(e.pointerId);
+  if (canvasPointers.size < 2) pinchPrevDist = null;
+  if (drag && (e.pointerId === undefined || e.pointerId === drag.id)) {
+    drag = null;
+  }
+  // If one finger remains after a pinch, hand off smoothly from its current position (zero snap).
+  if (!drag && canvasPointers.size === 1) {
+    const [remId, remPt] = canvasPointers.entries().next().value;
+    drag = { x: remPt.x, y: remPt.y, dragged: false, id: remId, type: remPt.type };
+  }
+};
+window.addEventListener('pointerup', endCanvasPointer);
+window.addEventListener('pointercancel', endCanvasPointer);
+canvas.addEventListener('lostpointercapture', endCanvasPointer);
+window.addEventListener('blur', () => { canvasPointers.clear(); drag = null; pinchPrevDist = null; });
 window.addEventListener('pointermove', (e) => {
-  if (!drag) return;
-  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if (canvasPointers.has(e.pointerId)) {
+    const pt = canvasPointers.get(e.pointerId);
+    pt.x = e.clientX; pt.y = e.clientY;
+  }
+  if (canvasPointers.size >= 2) {
+    const pts = [...canvasPointers.values()];
+    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    if (pinchPrevDist !== null && dist > 10) {
+      const delta = dist - pinchPrevDist;
+      // Pinch apart (delta > 0) zooms IN (smaller camDist); pinch together zooms OUT (larger camDist).
+      state.camDist = Math.max(CAM_ZOOM_MIN, Math.min(CAM_ZOOM_MAX, state.camDist - delta * 2.4));
+    }
+    pinchPrevDist = dist;
+    return;
+  }
+  if (!drag || e.pointerId !== drag.id) return;
+  const rawDx = e.clientX - drag.x, rawDy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  const dx = Math.max(-120, Math.min(120, rawDx));
+  const dy = Math.max(-120, Math.min(120, rawDy));
   if (Math.abs(dx) + Math.abs(dy) > 0) {
     drag.dragged = true;
-    // GGCameraModeOrbital / base renderer drag: euler.y -= dx*0.003, euler.x -= dy*0.003
-    state.camYaw -= dx * CAM_LOOK_SPEED;
+    const speed = drag.type === 'touch' ? CAM_TOUCH_LOOK_SPEED : CAM_LOOK_SPEED;
+    // GGCameraModeOrbital / base renderer drag: euler.y -= dx*speed, euler.x -= dy*speed
+    state.camYaw -= dx * speed;
     const maxP = Math.PI / 2 - 0.01;
-    state.camPitch = Math.max(-maxP, Math.min(maxP, state.camPitch - dy * CAM_LOOK_SPEED));
-    drag.x = e.clientX; drag.y = e.clientY;
+    state.camPitch = Math.max(-maxP, Math.min(maxP, state.camPitch - dy * speed));
   }
 });
 // Authored wheel zoom: DefaultInput.ini MouseScrollUp=GBA_ZoomIn / MouseScrollDown=GBA_ZoomOut,
@@ -2795,6 +2862,18 @@ function setupTouchControls() {
   }
   window.addEventListener('blur', () => { ptrId = null; syncStick(); state.keyDown.delete('Space'); });
   window.addEventListener('resize', () => { if (ptrId !== null) { ptrId = null; syncStick(); } });
+  window.addEventListener('orientationchange', () => {
+    if (ptrId !== null) { ptrId = null; syncStick(); }
+    setTimeout(() => resizeViewport(), 120);
+  });
+  const rotHint = document.getElementById('rotateHint');
+  if (rotHint) {
+    rotHint.addEventListener('click', (e) => {
+      e.stopPropagation();
+      tryLockLandscape(true);
+      document.body.classList.add('rotate-dismissed');
+    });
+  }
 }
 
 // ---------- goat & pad gameplay ----------
@@ -3792,6 +3871,7 @@ function syncModeUI() {
 function startSwoopToGoat() {
   if (state.appMode !== 'board') return;
   ensureAudio();
+  tryLockLandscape(true);
   const sw = state.swoop;
   computeBoardCamera(canvas.width || window.innerWidth, canvas.height || window.innerHeight, sw.fromEye, sw.fromTarget, sw.fromUp);
   sw.fromQuat = basisToQuat(sw.fromEye, sw.fromTarget, sw.fromUp);
@@ -4709,7 +4789,7 @@ function resizeViewport() {
   ensureSceneFbo(cw, ch);
   state.reversedDepth = sceneFboOk;
   state.aspect = cw / ch;
-  state.vfov = 2 * Math.atan(Math.tan(state.hfov / 2) / state.aspect);
+  state.vfov = Math.min(82 * Math.PI / 180, 2 * Math.atan(Math.tan(state.hfov / 2) / state.aspect));
   return { width: cw, height: ch, aspect: state.aspect, vfovDeg: state.vfov * 180 / Math.PI };
 }
 

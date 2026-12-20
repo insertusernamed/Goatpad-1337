@@ -1,0 +1,9 @@
+{
+  "name": "Goatpad 1337",
+  "short_name": "Goatpad 1337",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#10151c",
+  "theme_color": "#10151c"
+}
