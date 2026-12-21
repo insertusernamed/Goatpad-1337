@@ -13,7 +13,9 @@ const HOST = process.env.HOST || '127.0.0.1';
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json',
-  '.bin': 'application/octet-stream', '.webp': 'image/webp', '.ogg': 'audio/ogg',
+  '.bin': 'application/octet-stream',
+  '.gz': 'application/octet-stream',
+  '.webmanifest': 'application/manifest+json', '.webp': 'image/webp', '.ogg': 'audio/ogg',
   '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
 };
 const COMPRESS = new Set(['.html', '.js', '.css', '.json', '.bin', '.svg']);

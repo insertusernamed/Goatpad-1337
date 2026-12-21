@@ -140,6 +140,66 @@
   #modeSwitchBtn:active { transform: scale(0.96); }
   body:not([data-mode="goat"]) #modeSwitchBtn { opacity: 0; pointer-events: none; }
   #modeSwitchBtn svg { width: 15px; height: 15px; flex: none; }
+  /* Classic <-> Remastered game-logo toggle pill (top-left, subtle glass) */
+  #styleToggle {
+    position: fixed; z-index: 5;
+    top: max(14px, env(safe-area-inset-top, 14px)); left: max(14px, var(--safe-l));
+    display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(14, 19, 26, 0.74);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.34);
+    touch-action: none;
+    transition: opacity .22s ease;
+  }
+  #styleToggle button {
+    appearance: none; border: none; background: transparent;
+    padding: 5px 10px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent;
+    opacity: 0.46; filter: saturate(0.45);
+    transition: opacity .18s ease, background .18s ease, filter .18s ease, transform .14s ease;
+  }
+  #styleToggle button:hover { opacity: 0.85; filter: saturate(0.9); }
+  #styleToggle button.active {
+    background: rgba(255, 255, 255, 0.14);
+    opacity: 1; filter: saturate(1);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+  }
+  #styleToggle button:active { transform: scale(0.95); }
+  #styleToggle img { height: 22px; width: auto; display: block; pointer-events: none; }
+  #styleToggle.loading { opacity: 0.65; pointer-events: none; }
+  #styleToggle.loading button.target { animation: stylePulse .8s ease-in-out infinite; opacity: 0.9; }
+  @keyframes stylePulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+  @media (max-width: 700px), (pointer: coarse) {
+    #styleToggle { padding: 2px; gap: 0; }
+    #styleToggle button:not(.active) { display: none; }
+    #styleToggle button.active {
+      padding: 4px 8px; gap: 5px; background: transparent; box-shadow: none;
+    }
+    #styleToggle button.active::after {
+      content: '⇄'; font: 600 11px/1 system-ui, sans-serif; color: rgba(255,255,255,0.68);
+    }
+    #styleToggle img { height: 16px; }
+  }
+  body[data-mode="swoop-in"] #styleToggle,
+  body[data-mode="swoop-out"] #styleToggle { opacity: 0; pointer-events: none; }
+  /* Halo Anniversary-style diagonal scan-wipe overlay for Classic <-> Remastered swap */
+  #styleWipe {
+    position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 4;
+    pointer-events: none; display: none;
+  }
+  #styleWipeLine {
+    position: fixed; top: -15vh; bottom: -15vh; left: 0; width: 4px; z-index: 4;
+    pointer-events: none; display: none;
+    transform-origin: center;
+    background: linear-gradient(180deg, rgba(255,255,255,0.2), #ffffff 50%, rgba(255,255,255,0.2));
+    box-shadow: 0 0 22px 5px rgba(178, 255, 102, 0.85), 0 0 8px 2px rgba(255, 255, 255, 0.95);
+  }
+  #styleWipeLine.to-classic {
+    box-shadow: 0 0 22px 5px rgba(140, 215, 255, 0.85), 0 0 8px 2px rgba(255, 255, 255, 0.95);
+  }
   #moveStick { position: absolute; touch-action: none; left: var(--safe-l); top: 0; bottom: 0; width: calc(50% - var(--safe-l)); }
   #moveStick .stickRing, #moveStick .stickKnob {
     position: absolute; left: calc(var(--group-l) + var(--stick) / 2); bottom: calc(var(--group-b) + var(--stick) / 2);
@@ -188,7 +248,17 @@
 </head>
 <body data-mode="board">
 <canvas id="gl" width="1280" height="720"></canvas>
+<canvas id="styleWipe"></canvas>
+<div id="styleWipeLine" aria-hidden="true"></div>
 <div id="loading">Loading Launchpad…</div>
+<div id="styleToggle" role="group" aria-label="Visual style">
+  <button type="button" data-style="classic" class="active" aria-pressed="true" title="Classic Goat Simulator">
+    <img src="./assets/hud/logo_classic.webp" alt="Goat Simulator Classic">
+  </button>
+  <button type="button" data-style="remastered" aria-pressed="false" title="Goat Simulator Remastered">
+    <img src="./assets/hud/logo_remastered.webp" alt="Goat Simulator Remastered">
+  </button>
+</div>
 <button id="boardGoatBadge" type="button" aria-label="Drop in as Goat" title="Drop in as Goat">
   <img class="cssLogoImg" src="./assets/hud/css_logo.webp" alt="">
 </button>

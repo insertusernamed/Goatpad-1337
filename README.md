@@ -33,6 +33,7 @@ You can also set the port with `PORT=9000 node server.mjs`.
 - Click pads or use `1` through `0`, `-`, `=` to hit pad rows.
 - Click the glowing Coffee Stain badge, or press `Enter`, to drop in as the goat.
 - Press `G` to switch between the soundboard and goat mode.
+- Use the game logo toggle in the top left to switch live between Classic and Goat Simulator Remastered visuals.
 
 **Goat mode**
 
@@ -47,6 +48,7 @@ You can also set the port with `PORT=9000 node server.mjs`.
 - `ragdoll-lib.js` is the 27 body PhysX style goat ragdoll solver and rules.
 - `static-build-core.js` and `static-build-worker.js` merge the static world geometry off the main thread.
 - `assets/` has the scene and collision data, textures, rigs, audio, and HUD images.
+- `assets/remastered/` has the optional Goat Simulator Remastered room, collision, lightmaps, and textures, loaded on demand when you switch styles.
 - `tools/precompress.mjs` regenerates the `.br` sidecars.
 - `tools/build_collision.mjs` rebuilds `assets/collision.bin` from `assets/scene.bin`.
 
@@ -54,4 +56,4 @@ You can also set the port with `PORT=9000 node server.mjs`.
 
 This is an unofficial fan project. Goat Simulator and all of its assets, characters, audio, and logos belong to Coffee Stain Studios. I am not affiliated with them and this is not endorsed by them. The code for the recreation itself is MIT licensed, see `LICENSE`.
 
-If you want to poke at the internals, `?diag=1` turns on debug diagnostics and `?mode=goat` drops you straight into goat mode.
+If you want to poke at the internals, `?diag=1` turns on debug diagnostics, `?mode=goat` drops you straight into goat mode, and `?style=remastered` boots straight into the remastered visuals.

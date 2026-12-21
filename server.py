@@ -18,6 +18,8 @@ TYPES = {
     '.css': 'text/css; charset=utf-8',
     '.json': 'application/json',
     '.bin': 'application/octet-stream',
+    '.gz': 'application/octet-stream',
+    '.webmanifest': 'application/manifest+json',
     '.webp': 'image/webp',
     '.ogg': 'audio/ogg',
     '.png': 'image/png',

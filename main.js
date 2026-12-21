@@ -829,14 +829,59 @@ void main() {
   outColor = vec4(color, 1.0);
 }`;
 
+// Visual style: 'classic' (UE3 original) or 'remastered' (UE4 Remastered assets).
+// Remastered .bin files are stored gzipped for fast GitHub Pages transfer and
+// decompressed via browser-native DecompressionStream('gzip').
+const INITIAL_STYLE = (() => {
+  const p = new URLSearchParams(location.search).get('style');
+  if (p === 'remastered' || p === 'classic') return p;
+  try { if (localStorage.getItem('goatpad_style') === 'remastered') return 'remastered'; } catch {}
+  return 'classic';
+})();
+async function fetchMaybeGz(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(url + ' ' + r.status);
+  const ab = await r.arrayBuffer();
+  const u8 = new Uint8Array(ab);
+  if (u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b && typeof DecompressionStream === 'function') {
+    return new Response(new Blob([ab]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  }
+  return ab;
+}
+let _remasteredTexSetP = null;
+function getRemasteredTexSet() {
+  if (!_remasteredTexSetP) {
+    _remasteredTexSetP = fetch('assets/remastered/tex_list.json')
+      .then(r => (r.ok ? r.json() : []))
+      .then(arr => new Set(arr))
+      .catch(() => new Set());
+  }
+  return _remasteredTexSetP;
+}
+function resolveStyleTexUrl(path, style, rmSet) {
+  if (style === 'remastered' && rmSet && path.startsWith('tex/')) {
+    const fn = path.slice(4);
+    if (rmSet.has(fn)) return 'assets/remastered/' + path;
+  }
+  return 'assets/' + path;
+}
+const _styleCache = new Map();
+const _sharedTexPromises = new Map();
+function loadTexShared(url, q = 0.5, flip = true, mip = true, fallback = [128,128,128,255], rgb = false) {
+  const key = `${url}|${q}|${flip ? 1 : 0}|${mip ? 1 : 0}|${rgb ? 1 : 0}`;
+  let p = _sharedTexPromises.get(key);
+  if (!p) { p = loadTexture(url, fallback, q, flip, mip, rgb); _sharedTexPromises.set(key, p); }
+  return p;
+}
 // Start critical asset transfers before the synchronous shader compile so
 // network latency overlaps GL program compilation (textures stay behind core
 // assets to avoid HTTP/1.1 connection contention delaying scene.bin).
 const _coreFetch = {
-  scene: fetch('assets/scene.bin').then(r => { if (!r.ok) throw new Error('scene.bin ' + r.status); return r.arrayBuffer(); }),
+  scene: fetchMaybeGz(INITIAL_STYLE === 'remastered' ? 'assets/remastered/scene.bin.gz' : 'assets/scene.bin'),
   dancer: fetch('assets/dancer.json').then(r => { if (!r.ok) throw new Error('dancer.json ' + r.status); return r.json(); }),
   goatRig: fetch('assets/goat_rig.json').then(r => { if (!r.ok) throw new Error('goat_rig.json ' + r.status); return r.json(); }),
-  collision: fetch('assets/collision.bin').then(r => { if (!r.ok) throw new Error('collision.bin ' + r.status); return r.arrayBuffer(); }),
+  collision: fetchMaybeGz(INITIAL_STYLE === 'remastered' ? 'assets/remastered/collision.bin.gz' : 'assets/collision.bin'),
+  remasteredTex: INITIAL_STYLE === 'remastered' ? getRemasteredTexSet() : Promise.resolve(null),
   ragdoll: fetch('assets/goat_ragdoll.json').then(r => { if (!r.ok) throw new Error('goat_ragdoll.json ' + r.status); return r.json(); }),
   props: fetch('assets/authentic_props.json').then(r => { if (!r.ok) throw new Error('authentic_props.json ' + r.status); return r.json(); }),
   audioMeta: fetch('assets/audio_meta.json').then(r => { if (!r.ok) throw new Error('audio_meta.json ' + r.status); return r.json(); }),
@@ -1084,6 +1129,7 @@ const INITIAL_APP_MODE = (new URLSearchParams(location.search).get('mode') === '
 const state = {
   ready: false,
   appMode: INITIAL_APP_MODE,
+  visualStyle: INITIAL_STYLE,
   swoop: {
     active: false, dir: 'in', t: 0, dur: 1.45, released: false,
     fromEye: [0, 0, 0], fromTarget: [0, 0, 0], fromUp: [0, 1, 0],
@@ -1405,7 +1451,7 @@ function buildStaticDrawsFinish() {
     const reflTex = b.reflName && textures.cube ? (textures.cube[b.reflName] || null) : null;
     const draw = {
       vao, count: b.ic, type: gl.UNSIGNED_INT,
-      color: b.color, tex: b.texName ? (texByName[b.texName] || null) : null, uvScale: b.uvScale, additive: b.additive, masked: b.masked, shade: b.shade,
+      color: b.color, tex: b.texName ? (texByName[b.texName] || null) : null, uvScale: b.uvScale, additive: b.additive, masked: b.masked, twoSided: !!b.twoSided, shade: b.shade,
       translucent: b.translucent, opacity: b.opacity, reflTex, reflMode: reflTex ? 1.0 : 0.0,
       reflScale: b.reflScale, center: b.translucent ? [b.cx / Math.max(1, b.vc), b.cy / Math.max(1, b.vc), b.cz / Math.max(1, b.vc)] : null,
       specColor: b.specColor, specPow: b.specPow,
@@ -3950,6 +3996,169 @@ function setupModeSwitchButton() {
       if (state.appMode === 'goat') startSwoopToBoard();
     });
   }
+  setupStyleToggle();
+}
+
+let _styleSwitching = false;
+function syncStyleToggleUI(targetStyle = null) {
+  const wrap = document.getElementById('styleToggle');
+  if (!wrap) return;
+  wrap.classList.toggle('loading', !!targetStyle);
+  for (const b of wrap.querySelectorAll('button[data-style]')) {
+    const s = b.dataset.style;
+    const active = s === state.visualStyle;
+    b.classList.toggle('active', active);
+    b.classList.toggle('target', s === targetStyle);
+    b.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+async function switchVisualStyle(nextStyle) {
+  if (_styleSwitching || !state.ready || (nextStyle !== 'classic' && nextStyle !== 'remastered')) return;
+  if (state.visualStyle === nextStyle) return;
+  _styleSwitching = true;
+  syncStyleToggleUI(nextStyle);
+  try {
+    let cached = _styleCache.get(nextStyle);
+    if (!cached) {
+      const isRm = nextStyle === 'remastered';
+      const [ab, colAb, rmSet] = await Promise.all([
+        fetchMaybeGz(isRm ? 'assets/remastered/scene.bin.gz' : 'assets/scene.bin'),
+        fetchMaybeGz(isRm ? 'assets/remastered/collision.bin.gz' : 'assets/collision.bin'),
+        isRm ? getRemasteredTexSet() : Promise.resolve(null),
+      ]);
+      const parsedScene = parseScene(ab);
+      const lmPrefix = isRm ? 'assets/remastered/' : 'assets/';
+      const lmP = Promise.all([
+        loadTexShared(lmPrefix + 'lm_avg.webp', 0.0, false, false, [0,0,0,255], true),
+        loadTexShared(lmPrefix + 'lm_dir.webp', 0.0, false, false, [255,255,255,255], true),
+        loadTexShared(lmPrefix + 'lm_shadow.webp', 0.0, false, false, [255,255,255,255], true),
+      ]);
+      const texEntries = Object.entries(parsedScene.header.textures || {});
+      const texP = Promise.all(texEntries.map(([name, path]) =>
+        loadTexShared(resolveStyleTexUrl(path, nextStyle, rmSet), 0.0).then(t => [name, t])
+      ));
+      const propSet = new Set();
+      let buckets = null;
+      try {
+        buckets = await startStaticBuildWorker(ab, propSet, null);
+      } catch {
+        buckets = self.StaticBuildCore.buildBuckets(parsedScene, propSet);
+      }
+      const [lmAtlases, texPairs] = await Promise.all([lmP, texP]);
+      const collision = parseCollision(colAb);
+      cached = { scene: parsedScene, buckets, lmAtlases, texPairs, collision };
+      _styleCache.set(nextStyle, cached);
+    }
+    // Snapshot the outgoing frame onto #styleWipe right before swapping so we can
+    // peel it away with a smooth diagonal scan-wipe revealing the live new scene!
+    const wipeCanvas = document.getElementById('styleWipe');
+    const wipeLine = document.getElementById('styleWipeLine');
+    let wipeReady = false;
+    if (wipeCanvas && wipeLine) {
+      try {
+        renderFrame(0);
+        wipeCanvas.width = canvas.width;
+        wipeCanvas.height = canvas.height;
+        const ctx2d = wipeCanvas.getContext('2d');
+        if (ctx2d) {
+          ctx2d.drawImage(canvas, 0, 0);
+          wipeCanvas.style.clipPath = 'inset(0 0 0 0)';
+          wipeCanvas.style.display = 'block';
+          wipeReady = true;
+        }
+      } catch {}
+    }
+    // Swap active scene, lightmaps, textures, static draws, and collision cleanly in one frame
+    // while keeping Goat position, active Launchpad beats, and audio uninterrupted.
+    for (const d of staticDraws) { if (d && d.vao) try { gl.deleteVertexArray(d.vao); } catch {} }
+    for (const o of ledOverlayDraws) { if (o && o.draw && o.draw.vao) try { gl.deleteVertexArray(o.draw.vao); } catch {} }
+    scene = cached.scene;
+    textures.lm_avg = cached.lmAtlases[0];
+    textures.lm_dir = cached.lmAtlases[1];
+    textures.lm_shadow = cached.lmAtlases[2];
+    if (!textures.byName) textures.byName = {};
+    for (const [name, t] of cached.texPairs) textures.byName[name] = t;
+    staticBuckets = cached.buckets;
+    buildStaticDrawsFinish();
+    state.collision = cached.collision;
+    if (state.ragdollCtl && typeof state.ragdollCtl.setCollision === 'function') {
+      state.ragdollCtl.setCollision(state.collision);
+    }
+    // Re-seat goat onto the new style's collision surface so minor height
+    // differences between Classic and Remastered props never drop the goat through.
+    if (state.appMode === 'goat' && !state.ragdoll) {
+      const g = state.goat;
+      const curFootY = state.groundY + (g.y || 0);
+      const newSup = querySupport(g.x, g.z, curFootY + 280, 120);
+      if (newSup !== null) {
+        const newGroundY = newSup + state.groundSupportOff;
+        state.supportTop = newSup;
+        state.groundY = newGroundY;
+        if (g.grounded || curFootY <= newGroundY + 25) {
+          g.y = 0; g.vy = Math.max(0, g.vy || 0); g.grounded = true;
+        } else {
+          g.y = Math.max(0, curFootY - newGroundY);
+        }
+      }
+    }
+    state.visualStyle = nextStyle;
+    try { localStorage.setItem('goatpad_style', nextStyle); } catch {}
+    if (wipeReady && wipeCanvas && wipeLine) {
+      const toRm = nextStyle === 'remastered';
+      wipeLine.classList.toggle('to-classic', !toRm);
+      wipeLine.style.display = 'block';
+      const dur = 680;
+      const tStart = performance.now();
+      const skew = 10; // diagonal tilt in vw%
+      const tickWipe = (now) => {
+        const s = Math.max(0, Math.min(1, (now - tStart) / dur));
+        // Smooth ease-in-out cubic
+        const u = s < 0.5 ? 4 * s * s * s : 1 - Math.pow(-2 * s + 2, 3) / 2;
+        if (toRm) {
+          // Sweep left -> right: keep old frame on the right of the diagonal
+          const xTop = -skew + u * (100 + skew * 2);
+          const xBot = xTop - skew;
+          wipeCanvas.style.clipPath = `polygon(${xTop}% 0%, 100% 0%, 100% 100%, ${xBot}% 100%)`;
+          wipeLine.style.transform = `translateX(${(xTop - skew * 0.5).toFixed(2)}vw) rotate(6deg)`;
+        } else {
+          // Sweep right -> left: keep old frame on the left of the diagonal
+          const xTop = 100 + skew - u * (100 + skew * 2);
+          const xBot = xTop - skew;
+          wipeCanvas.style.clipPath = `polygon(0% 0%, ${xTop}% 0%, ${xBot}% 100%, 0% 100%)`;
+          wipeLine.style.transform = `translateX(${(xTop - skew * 0.5).toFixed(2)}vw) rotate(6deg)`;
+        }
+        wipeLine.style.opacity = String(Math.sin(s * Math.PI));
+        if (s < 1) {
+          requestAnimationFrame(tickWipe);
+        } else {
+          wipeCanvas.style.display = 'none';
+          wipeCanvas.style.clipPath = '';
+          wipeLine.style.display = 'none';
+        }
+      };
+      requestAnimationFrame(tickWipe);
+    }
+  } catch (err) {
+    console.error('switchVisualStyle failed', err);
+  } finally {
+    _styleSwitching = false;
+    syncStyleToggleUI(null);
+  }
+}
+function setupStyleToggle() {
+  syncStyleToggleUI(null);
+  const wrap = document.getElementById('styleToggle');
+  if (!wrap) return;
+  const isCompact = () => !!(window.matchMedia && window.matchMedia('(max-width: 700px), (pointer: coarse)').matches);
+  for (const b of wrap.querySelectorAll('button[data-style]')) {
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const target = (isCompact() && b.dataset.style === state.visualStyle)
+        ? (state.visualStyle === 'classic' ? 'remastered' : 'classic')
+        : b.dataset.style;
+      switchVisualStyle(target);
+    });
+  }
 }
 
 function updateGame(dt) {
@@ -5354,12 +5563,20 @@ function renderFrame(dt) {
   // Back-face culling removes hidden faces from closed opaque world/prop meshes
   // (less GPU fill/vertex work); translucent glass/additive passes stay two-sided.
   gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CW);
-  // pass 0 opaque/masked, pass 1 sorted translucent glass (alpha blend, no depth write), pass 2 additive
+  // pass 0 opaque/masked (two-sided foliage disables culling per draw),
+  // pass 1 sorted translucent glass (alpha blend, no depth write), pass 2 additive
+  let _cullOn = true;
   for (let di = 0, dn = staticDraws.length; di < dn; di++) {
     const d = staticDraws[di];
     if (d.translucent || d.additive) continue;
+    const wantCull = !d.twoSided;
+    if (wantCull !== _cullOn) {
+      if (wantCull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
+      _cullOn = wantCull;
+    }
     applyBasicDraw(d);
   }
+  if (!_cullOn) { gl.enable(gl.CULL_FACE); _cullOn = true; }
   // UE3 CULL_DISTANCE_TO_BOUNDS LOD selection (hFOV / DefaultFOV 70 scaling).
   const fovRatio = (state.hfov * 180 / Math.PI) / 70;
   for (let li = 0, ln = lodActors.length; li < ln; li++) {
@@ -5687,16 +5904,11 @@ async function init() {
   ];
   // Single deduped texture load table: every URL/options pair decodes once.
   const texPromises = new Map();
-  const loadTex = (url, q = 0.5, flip = true, mip = true, fallback = [128,128,128,255], rgb = false) => {
-    const key = `${url}|${q}|${flip ? 1 : 0}|${mip ? 1 : 0}|${rgb ? 1 : 0}`;
-    let p = texPromises.get(key);
-    if (!p) { p = loadTexture(url, fallback, q, flip, mip, rgb); texPromises.set(key, p); }
-    return p;
-  };
+  const loadTex = loadTexShared;
   _t = performance.now();
-  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta, padTriggerData, skyAb] = await Promise.all([
+  const [ab, dancerData, goatRigData, colAb, ragdollData, authPropData, audioMeta, padTriggerData, skyAb, initRmSet] = await Promise.all([
     _coreFetch.scene, _coreFetch.dancer, _coreFetch.goatRig, _coreFetch.collision, _coreFetch.ragdoll,
-    _coreFetch.props, _coreFetch.audioMeta, _coreFetch.padTriggers, _coreFetch.sky,
+    _coreFetch.props, _coreFetch.audioMeta, _coreFetch.padTriggers, _coreFetch.sky, _coreFetch.remasteredTex,
   ]);
   _lt.fetchWaitMs = +(performance.now() - _t).toFixed(1);
   hitchMark('fetch-wait', { ms: _lt.fetchWaitMs });
@@ -5736,10 +5948,11 @@ async function init() {
     loadTex(sm.header.textures.cloudNormal, 0.0, false, true, [128,128,255,255], true),
     loadTex(sm.header.textures.stars, 0.0, false, true, [0,0,0,255], true),
   ]).then(v => { _lt.skyMs = +(performance.now() - _loadT0).toFixed(1); return v; });
+  const lmPrefix = INITIAL_STYLE === 'remastered' ? 'assets/remastered/' : 'assets/';
   const lmP = Promise.all([
-    loadTex('assets/lm_avg.webp', 0.0, false, false, [0,0,0,255], true),
-    loadTex('assets/lm_dir.webp', 0.0, false, false, [0,0,0,255], true),
-    loadTex('assets/lm_shadow.webp', 0.0, false, false, [255,255,255,255], true),
+    loadTex(lmPrefix + 'lm_avg.webp', 0.0, false, false, [0,0,0,255], true),
+    loadTex(lmPrefix + 'lm_dir.webp', 0.0, false, false, [255,255,255,255], true),
+    loadTex(lmPrefix + 'lm_shadow.webp', 0.0, false, false, [255,255,255,255], true),
   ]).then(v => { _lt.lmAtlasesMs = +(performance.now() - _loadT0).toFixed(1); return v; });
   const cubeP = Promise.all([
     loadTex('assets/tex/Level_02_cube.webp', 0.0, false, true, undefined, true),
@@ -5752,7 +5965,7 @@ async function init() {
   const jobs = BASE_TEX_JOBS.slice();
   const baseIdx = new Map(BASE_TEX_JOBS.map((j, i) => [j[0], i]));
   for (const [name, path] of Object.entries(scene.header.textures || {})) {
-    const url = 'assets/' + path;
+    const url = resolveStyleTexUrl(path, INITIAL_STYLE, initRmSet);
     if (baseIdx.has(name) && BASE_TEX_JOBS[baseIdx.get(name)][1] === url) continue;
     jobs.push([name, url, 0.0]);
   }
@@ -5804,8 +6017,14 @@ async function init() {
   _lt.physicsPropsMs = +(performance.now() - _t).toFixed(1);
   await workerP;
   hitchMark('worker-joined');
+  const _initBuckets = staticBuckets;
   _t = performance.now();
   buildStaticDrawsFinish();
+  _styleCache.set(INITIAL_STYLE, {
+    scene, buckets: _initBuckets, lmAtlases,
+    texPairs: Object.keys(scene.header.textures || {}).map(n => [n, textures.byName[n]]),
+    collision: state.collision,
+  });
   _lt.staticDrawsUploadMs = +(performance.now() - _t).toFixed(1);
   _lt.staticDrawsMs = +_lt.staticDrawsUploadMs;
   hitchMark('static-upload', { ms: _lt.staticDrawsUploadMs });

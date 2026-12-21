@@ -73,10 +73,16 @@ function buildStaticBuckets(scene, propSet) {
       // (no lightmap, revealed in sequence by the 0.87 s SeqAct_Delay chain: overlay
       // order descending world z = gridV columns 0..7).
       let ledOverlayIndex = -1;
-      if (a.mesh === 'Thermos_02' && Math.abs(M[12] - 10452.5) < 30) {
+      let ledTexOverride = false;
+      if ((a.mesh === 'Thermos_02' && Math.abs(M[12] - 10452.5) < 30) || (a.mesh === 'SM_Kitchen_CeilingLamp' && Math.abs(M[12] - 10500) < 120)) {
         const lz = M[14];
-        const overlay = !(a.lm || a.subLm);
-        color = overlay ? [12.8, 24.9, 4.1] : [1.12, 2.6, 0.68];
+        const overlay = a.isLedLit ? true : (a.isLedBase ? false : !(a.lm || a.subLm));
+        if (a.mesh === 'SM_Kitchen_CeilingLamp') {
+          color = overlay ? [0.75, 1.0, 0.25] : [0.035, 0.11, 0.03];
+          ledTexOverride = true;
+        } else {
+          color = overlay ? [12.8, 24.9, 4.1] : [1.12, 2.6, 0.68];
+        }
         if (overlay) {
           let best = 1e9;
           for (let ci = 0; ci < LED_Z.length; ci++) {
@@ -95,14 +101,15 @@ function buildStaticBuckets(scene, propSet) {
       const normalScale = m.nuv || [1, 1];
       const detailScale = m.duv || [3, 3];
       const additive = m.blend === 'BLEND_Additive';
-      const masked = m.blend === 'BLEND_Masked' && ['beech_03','beech_01_beech_a','Bush_01','Bush_02','Grass_02'].includes(a.mesh);
+      const masked = m.blend === 'BLEND_Masked' && (['beech_03','beech_01_beech_a','Bush_01','Bush_02','Grass_02'].includes(a.mesh) || a.mesh.startsWith('SM_Bush_') || a.mesh.startsWith('SM_Tree_') || a.mesh.startsWith('SM_Hedge_'));
+      const twoSided = !!m.twoSided || masked;
       // Authentic UE3 BLEND_Translucent (house window + Hotel_Glass_APEX panes):
       // material opacity and authored reflection cubemap atlas.
       const translucent = m.blend === 'BLEND_Translucent';
       const opacity = translucent ? (m.opacity !== undefined ? m.opacity : 1.0) : 1.0;
       const reflName = translucent && m.refl ? m.refl : null;
       const reflScale = reflName ? (m.rs || [0.5, 0.5, 0.5]) : [0, 0, 0];
-      const shade = translucent ? 0.0 : 1.0;
+      const shade = (translucent || ledTexOverride) ? 0.0 : 1.0;
       const env = (a.src !== undefined && scene.header.env) ? (scene.header.env[String(a.src)] || null) : null;
       const receivesSun = (env && !additive && !translucent) ? 1.0 : 0.0;
       const envKey = env ? (env.dom + '|' + env.up.join(',') + '|' + env.lo.join(',') + '|' + (env.dir ? env.dir.join(',') : '') + '|' + (env.rad ? env.rad.join(',') : '')) : '';
@@ -115,9 +122,9 @@ function buildStaticBuckets(scene, propSet) {
       const useSh = !!(shCell && shade > 0.5 && !additive && !vlmData);
       const SW = (atlas && atlas.shadowW) || 1, SH = (atlas && atlas.shadowH) || 1;
       const sunRel = vlmData ? (a.sunRel !== undefined ? a.sunRel : 1) : (subLm && subLm.sun !== undefined ? subLm.sun : (a.sunRel !== undefined ? a.sunRel : 1));
-      const key = (item.owner >= 0 ? 'lod' + item.owner + '_' + level + '|' : '') + (vlmData ? 'vlm|' : '') + (useSh ? 'sh|' : '') + 'sr' + sunRel + '|' + (translucent ? 'tr' + actorIdx + '|' : '') + (ledOverlayIndex >= 0 ? 'ledov' + ledOverlayIndex + '|' : '') + (m.tex || '') + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + shade + '|' + opacity + '|' + (reflName || '') + '|' + specColor.join(',') + '|' + specPow + '|' + emissive.join(',') + '|' + (m.ntex || '') + '|' + (m.dtex || '') + '|' + normalScale.join(',') + '|' + detailScale.join(',') + '|' + receivesSun + '|' + envKey;
+      const key = (item.owner >= 0 ? 'lod' + item.owner + '_' + level + '|' : '') + (vlmData ? 'vlm|' : '') + (useSh ? 'sh|' : '') + 'sr' + sunRel + '|' + (translucent ? 'tr' + actorIdx + '|' : '') + (ledOverlayIndex >= 0 ? 'ledov' + ledOverlayIndex + '|' : '') + (ledTexOverride ? '' : (m.tex || '')) + '|' + color.join(',') + '|' + uvScale[0] + ',' + uvScale[1] + '|' + additive + '|' + masked + '|' + twoSided + '|' + shade + '|' + opacity + '|' + (reflName || '') + '|' + specColor.join(',') + '|' + specPow + '|' + emissive.join(',') + '|' + (m.ntex || '') + '|' + (m.dtex || '') + '|' + normalScale.join(',') + '|' + detailScale.join(',') + '|' + receivesSun + '|' + envKey;
       let b = buckets.get(key);
-      if (!b) { b = { texName: m.tex || null, color, uvScale, additive, masked, translucent, opacity, reflName, reflScale, shade, specColor, specPow, emissive, normalTexName: m.ntex || null, detailTexName: m.dtex || null, normalScale, detailScale, receivesSun, env, ledOverlayIndex, lodOwner: item.owner, lodLevel: level, vlm: !!vlmData, hasShadow: useSh, sunRel, pos: new Float32Array(0), nrm: new Float32Array(0), uv: new Float32Array(0), lmu: new Float32Array(0), ls0: new Float32Array(0), ls1: new Float32Array(0), tan: new Float32Array(0), cell: new Float32Array(0), shu: new Float32Array(0), shcell: new Float32Array(0), idx: new Uint32Array(0), vc: 0, ic: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
+      if (!b) { b = { texName: ledTexOverride ? null : (m.tex || null), color, uvScale, additive, masked, twoSided, translucent, opacity, reflName, reflScale, shade, specColor, specPow, emissive, normalTexName: m.ntex || null, detailTexName: m.dtex || null, normalScale, detailScale, receivesSun, env, ledOverlayIndex, lodOwner: item.owner, lodLevel: level, vlm: !!vlmData, hasShadow: useSh, sunRel, pos: new Float32Array(0), nrm: new Float32Array(0), uv: new Float32Array(0), lmu: new Float32Array(0), ls0: new Float32Array(0), ls1: new Float32Array(0), tan: new Float32Array(0), cell: new Float32Array(0), shu: new Float32Array(0), shcell: new Float32Array(0), idx: new Uint32Array(0), vc: 0, ic: 0, cx: 0, cy: 0, cz: 0 }; buckets.set(key, b); }
       const vc = mesh.vcount;
       // Pass 1: size the bucket exactly so pass 2 writes into final-sized
       // typed arrays (no doubling reallocations / slack memory / transfers).
