@@ -4121,21 +4121,50 @@ async function switchVisualStyle(nextStyle) {
     if (state.ragdollCtl && typeof state.ragdollCtl.setCollision === 'function') {
       state.ragdollCtl.setCollision(state.collision);
     }
-    // Re-seat goat onto the new style's collision surface so minor height
-    // differences between Classic and Remastered props never drop the goat through.
-    if (state.appMode === 'goat' && !state.ragdoll) {
+    // Re-seat goat onto the new style's collision surface so height or footprint
+    // differences between Classic and Remastered props (speakers +390u, chair +464u,
+    // sofa +500u, desk/monitors) never embed or drop the goat through geometry.
+    if (state.appMode === 'goat') {
       const g = state.goat;
       const curFootY = state.groundY + (g.y || 0);
-      const newSup = querySupport(g.x, g.z, curFootY + 280, 120);
-      if (newSup !== null) {
+      const sampleSupport = (px, pz, maxY) => {
+        let best = querySupport(px, pz, maxY, 36);
+        const r = 22;
+        for (const [ox, oz] of [[r,0],[-r,0],[0,r],[0,-r]]) {
+          const s = querySupport(px + ox, pz + oz, maxY, 24);
+          if (s !== null && (best === null || s > best)) best = s;
+        }
+        return best;
+      };
+      // Search up to +700u above current feet so taller Remastered props lift the goat cleanly on top.
+      const newSup = sampleSupport(g.x, g.z, curFootY + 700);
+      if (state.ragdoll && state.ragdollCtl && state.ragdollCtl.active) {
+        const rb = state.ragdollCtl.rootBody();
+        if (rb && newSup !== null && rb.position.y < newSup + 32) {
+          const lift = (newSup + 40) - rb.position.y;
+          const solver = state.ragdollCtl.solver;
+          if (solver && solver.bodies) {
+            for (const b of solver.bodies) {
+              b.position.y += lift;
+              if (b.velocity.y < 0) b.velocity.y = 0;
+            }
+          }
+          state.supportTop = newSup;
+          state.groundY = newSup + state.groundSupportOff;
+        }
+      } else if (newSup !== null) {
         const newGroundY = newSup + state.groundSupportOff;
         state.supportTop = newSup;
         state.groundY = newGroundY;
-        if (g.grounded || curFootY <= newGroundY + 25) {
+        if (newSup >= curFootY - 80) {
+          // Surface is at or above current feet (e.g. taller Remastered prop): place cleanly on top.
           g.y = 0; g.vy = Math.max(0, g.vy || 0); g.grounded = true;
         } else {
+          // Prop moved away underneath: preserve exact world altitude and fall naturally (never teleport).
           g.y = Math.max(0, curFootY - newGroundY);
+          g.grounded = false;
         }
+        resolveWorldXZ(g, state.supportTop + g.y + 17);
       }
     }
     state.visualStyle = nextStyle;
