@@ -2067,6 +2067,34 @@ function buildRagdollCollision() {
         hx: hx0 * p.sx, hz: hz0 * p.sz, y0: p.y - hy0 * p.sy, y1: p.y + hy0 * p.sy });
     }
   }
+  // Thick solid slab boxes for the Launchpad chassis (GoatPad_Base / Brush_2)
+  // and Desk tabletop (Desk_01 / SM_OfficeDesk) so fast-falling ragdoll bodies
+  // can never tunnel through the thin top surface triangles.
+  extraBoxes.push({
+    cx: 12758.5, cz: 16968.0, axx: 1, axz: 0, bxx: 0, bxz: 1,
+    hx: 3610, hz: 2875, y0: -403.5, y1: 24.3,
+  });
+  if (typeof scene !== 'undefined' && scene && scene.header && scene.header.actors) {
+    for (const a of scene.header.actors) {
+      if (a.mesh !== 'Desk_01' && a.mesh !== 'SM_OfficeDesk') continue;
+      const m = scene.meshes && scene.meshes[a.mesh];
+      if (!m || !a.model) continue;
+      const bb = meshBBox(m);
+      const M = a.model;
+      // Local XZ axes in world space (projected onto XZ plane)
+      let axx = M[0], axz = M[2], al = Math.hypot(axx, axz) || 1;
+      let bxx = M[8], bxz = M[10], bl = Math.hypot(bxx, bxz) || 1;
+      const lcx = (bb[0] + bb[3]) * 0.5, lcz = (bb[2] + bb[5]) * 0.5;
+      const wcx = M[0]*lcx + M[8]*lcz + M[12];
+      const wcz = M[2]*lcx + M[10]*lcz + M[14];
+      const hx = (bb[3] - bb[0]) * 0.5 * al;
+      const hz = (bb[5] - bb[2]) * 0.5 * bl;
+      extraBoxes.push({
+        cx: wcx, cz: wcz, axx: axx / al, axz: axz / al, bxx: bxx / bl, bxz: bxz / bl,
+        hx, hz, y0: -720, y1: -278.5,
+      });
+    }
+  }
   const boxes = extraBoxes.length ? c.boxes.concat(extraBoxes) : c.boxes;
   const tmpV = [0, 0, 0];
   function closestOnTri(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz, out) {
@@ -2216,7 +2244,13 @@ function buildRagdoll(data) {
     const p = goatRig.bonesData[i].parent;
     b.parent = (p >= 0 && p < i) ? proxies[p] : null;
   });
-  state.ragdollCollision = buildRagdollCollision();
+  const colProxy = {
+    inner: buildRagdollCollision(),
+    sphereContacts(center, radius, sink) { return this.inner ? this.inner.sphereContacts(center, radius, sink) : 0; },
+    contactAt(center, half) { return this.inner ? this.inner.contactAt(center, half) : null; },
+  };
+  state.ragdollCollisionProxy = colProxy;
+  state.ragdollCollision = colProxy;
   state.ragdollProxies = proxies;
   state.ragdollScratch = {
     model: new T.Matrix4(), mount: new T.Matrix4(), localM: new T.Matrix4(), localWorld: new T.Matrix4(),
@@ -4081,6 +4115,9 @@ async function switchVisualStyle(nextStyle) {
     staticBuckets = cached.buckets;
     buildStaticDrawsFinish();
     state.collision = cached.collision;
+    // Rebuild ragdoll collision delegate so the ragdoll solver uses the new style's
+    // triangles and Desk/Launchpad solid slab boxes immediately.
+    if (state.ragdollCollisionProxy) state.ragdollCollisionProxy.inner = buildRagdollCollision();
     if (state.ragdollCtl && typeof state.ragdollCtl.setCollision === 'function') {
       state.ragdollCtl.setCollision(state.collision);
     }
@@ -4327,7 +4364,11 @@ function updateGame(dt) {
     const curSupport = state.supportTop;
     resolveWorldXZ(g, curSupport + g.y + 17);
     // Walkable support query (GoatPad deck / World_BSP ramp / cooked floor slabs).
-    const maxStep = curSupport + g.y + STEP_UP;
+    // When falling fast, sweep from the pre-step height so high-speed drops
+    // (-4000 u/s) never skip past the Launchpad or Desk on low-FPS frames.
+    const prevAbsH = curSupport + g.y;
+    const fallLead = (!g.grounded && g.vy < 0) ? Math.min(350, -g.vy * dt * 1.5) : 0;
+    const maxStep = prevAbsH + STEP_UP + fallLead;
     const sup = querySupport(g.x, g.z, maxStep);
     if (sup !== null) {
       if (g.grounded) {
@@ -4446,8 +4487,13 @@ function updateGame(dt) {
       if (!g.grounded) g.vy = Math.max(-TERMINAL_VELOCITY, vy0 - PAWN_GRAVITY_Z * dt);
       // Trapezoidal vertical step matches the continuous 650/-1500 ballistic arc
       // (apex 140.83 u, air time 0.867 s) independent of 60 Hz frame phase.
+      const prevGy = g.y;
       g.y += (vy0 + g.vy) * 0.5 * dt;
       if (g.y <= 0) {
+        // Clamp feet onto the contact surface BEFORE spawning a landing ragdoll;
+        // otherwise a -4000 u/s drop leaves g.y < -100 and spawns all 27 ragdoll
+        // bodies underneath the Launchpad/Desk!
+        g.y = 0;
         if (!g.grounded) {
           // GGGoat.Landed: impact uses the pre-response velocity at contact.
           const impactVx = g.vx || 0, impactVz = g.vz || 0, impactVy = g.vy;
@@ -4482,7 +4528,10 @@ function updateGame(dt) {
           if (state.impactEvents.length > 32) state.impactEvents.shift();
           state.triedPerfectLanding = false;
           if (ragdollReason === 'orientation' || ragdollReason === 'speed') {
-            const velUE = [impactVx, -impactVz, impactVy];
+            // Clamp downward floor-punch velocity on landing impact so the ragdoll
+            // splats/bounces on top of the Launchpad/Desk instead of tunneling through.
+            const landedVz = Math.max(-240, impactVy * 0.12);
+            const velUE = [impactVx, -impactVz, landedVz];
             const started = startRagdollFromVelocity(velUE, ragdollReason, {
               impactSpeed: +impactSpeed.toFixed(1), horizontalSpeed: +hSpeed.toFixed(1), facingDot: +facingDot.toFixed(3),
             });
